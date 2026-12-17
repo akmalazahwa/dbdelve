@@ -1,23 +1,17 @@
 name: release
 
-# Run from the Actions tab. Unticked, it builds every asset, signs them and
-# publishes nothing -- the point is finding out whether they build and whether
-# the signing key is the one the app trusts. Ticked, it tags the
-# commit as v<Cargo.toml version>, publishes the release once every asset
-# exists, and repoints the Homebrew cask. A version with a hyphen
-# (0.2.0-rc.1) is published as a pre-release, may come from any branch, and
-# leaves the cask alone.
+# Run from the Actions tab. Unticked, it builds the Linux (x86_64) and Windows
+# assets (and signs them if UPDATE_SIGNING_KEY is set) without publishing.
+# Ticked, it tags the commit as v<Cargo.toml version> and publishes the release
+# to this repository's GitHub Releases. A version with a hyphen (0.2.0-rc.1) is
+# published as a pre-release and may come from any branch.
 #
-# The nightly channel builds DBDelve Nightly, a separate app, from main: every
-# day on the schedule, or from the Actions tab with channel set to nightly. Its
-# version is Cargo.toml's with the patch bumped, then -nightly.<UTC
-# date>.<run number>, so it never needs a bump. A scheduled run publishes, and
-# skips itself when main has not moved since the last nightly. Each nightly is
-# a pre-release, repoints the dbdelve@nightly cask, and the oldest beyond the
-# newest 14 are deleted with their tags.
+# The nightly channel builds DBDelve Nightly from main when triggered from the
+# Actions tab with channel set to nightly. Its version is Cargo.toml's with the
+# patch bumped, then -nightly.<UTC date>.<run number>, so it never needs a bump.
+# Each nightly is a pre-release, and the oldest beyond the newest 14 are
+# deleted with their tags.
 on:
-  schedule:
-    - cron: "17 3 * * *"
   workflow_dispatch:
     inputs:
       publish:
@@ -129,10 +123,9 @@ jobs:
     strategy:
       matrix:
         # 22.04, never ubuntu-latest: glibc is forward-compatible only, so a
-        # binary linked against a newer runner's glibc will not start on Ubuntu
-        # 22.04 or on Debian stable. The oldest runner we build on is the
-        # oldest system the release runs on.
-        runner: [ubuntu-22.04, ubuntu-22.04-arm]
+        # binary linked against a newer runner's glibc will not start on older
+        # distros. Built for x86_64 (works on Arch Linux x86_64).
+        runner: [ubuntu-22.04]
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -176,63 +169,6 @@ jobs:
             target/linux/dbdelve-*.AppImage
           if-no-files-found: error
 
-  macos:
-    needs: version
-    if: needs.version.outputs.build == 'true'
-    # arm64, which is all the cask installs on.
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - if: needs.version.outputs.channel == 'nightly'
-        run: |
-          echo "DBDELVE_CHANNEL=nightly" >> "$GITHUB_ENV"
-          echo "DBDELVE_VERSION=$VERSION" >> "$GITHUB_ENV"
-        env:
-          VERSION: ${{ needs.version.outputs.version }}
-
-      # bundle.sh also builds the ODBC bridge; unixODBC compiles from source
-      # into it with the runner's C compiler, so nothing is installed here.
-      # Ad-hoc, deliberately: a Developer ID is the only identity Gatekeeper
-      # would trust, and a signature from an issuer the user does not trust
-      # reads worse than an anonymous one. The price is that the hash moves
-      # every release, so the Keychain asks once more after each update.
-      - run: dev/bundle.sh
-        env:
-          DBDELVE_CHANNEL: ${{ needs.version.outputs.channel == 'nightly' && 'nightly' || 'release' }}
-          DBDELVE_SIGN_ID: "-"
-
-      # A symlink beside the app is the whole of the drag-to-install convention.
-      - run: |
-          if [[ "$CHANNEL" == nightly ]]; then
-            NAME="DBDelve Nightly"
-            APP="target/macos-nightly/DBDelve Nightly.app"
-            DMG="target/DBDelve-Nightly-$VERSION.dmg"
-          else
-            NAME=DBDelve
-            APP=target/DBDelve.app
-            DMG="target/DBDelve-$VERSION.dmg"
-          fi
-          mkdir -p target/dmg
-          cp -R "$APP" target/dmg/
-          ln -s /Applications target/dmg/Applications
-          # hdiutil's own estimate from -srcfolder came up short once the
-          # binary grew; it only sizes the scratch image, not the compressed DMG.
-          SIZE_MB=$(( $(du -sm target/dmg | cut -f1) * 2 + 50 ))
-          hdiutil create -volname "$NAME $VERSION" -srcfolder target/dmg \
-            -size "${SIZE_MB}m" -ov -format UDZO "$DMG"
-        env:
-          CHANNEL: ${{ needs.version.outputs.channel }}
-          VERSION: ${{ needs.version.outputs.version }}
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: macos
-          path: target/DBDelve-*.dmg
-          if-no-files-found: error
-
   windows:
     needs: version
     if: needs.version.outputs.build == 'true'
@@ -266,10 +202,10 @@ jobs:
             target/windows/dbdelve-*-setup.exe
           if-no-files-found: error
 
-  # Its own job, and not gated on publishing, so an unticked run proves the
-  # secret signs what the app will accept before a release depends on it.
+  # Signs assets with minisign when UPDATE_SIGNING_KEY is configured; otherwise
+  # skips signing so fork releases work out of the box without auto-update keys.
   sign:
-    needs: [linux, macos, windows]
+    needs: [linux, windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -280,20 +216,14 @@ jobs:
           path: dist
           merge-multiple: true
 
-      # Every asset gets a minisign signature beside it, `<asset>.minisig`,
-      # which is what the app checks an update against before installing it.
-      # All of them, not only the DMG, so the other platforms' updaters need
-      # nothing new here. UPDATE_SIGNING_KEY is an unencrypted minisign secret
-      # key; without it nothing is published, since a release without
-      # signatures is one no installed app will update to.
-      - run: sudo apt-get update && sudo apt-get install -y minisign
-      - run: |
+      - id: sign
+        run: |
           if [[ -z "$UPDATE_SIGNING_KEY" ]]; then
-            echo "the UPDATE_SIGNING_KEY secret is not set -- releases must be signed" >&2
-            exit 1
+            echo "::notice::UPDATE_SIGNING_KEY is not set -- skipping minisign signatures"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
-          # The key the app is built with, so a secret that does not match it
-          # fails here instead of in every installed app.
+          sudo apt-get update && sudo apt-get install -y minisign
           PUBLIC_KEY="$(sed -n 's/^const RELEASE_PUBLIC_KEY: &str = "\(.*\)";$/\1/p' src/update/download.rs)"
           if ! grep -qxF "PUBLIC_KEY=\"$PUBLIC_KEY\"" install.sh; then
             echo "install.sh does not check downloads against the app's release key" >&2
@@ -304,24 +234,21 @@ jobs:
           printf '%s\n' "$UPDATE_SIGNING_KEY" > "$KEY"
           for ASSET in dist/*; do
             minisign -S -s "$KEY" -m "$ASSET" -x "$ASSET.minisig" < /dev/null
-            # The app verifies prehashed signatures only (algorithm "ED");
-            # a minisign old enough to make the legacy kind must fail here.
             if [[ "$(sed -n 2p "$ASSET.minisig" | base64 -d | head -c 2)" != ED ]]; then
               echo "$ASSET.minisig is not a prehashed signature" >&2
               exit 1
             fi
-            # The app requires the trusted comment, which the signature covers,
-            # to name the asset it downloaded: minisign's default
-            # `file:<basename>` is what binds a signature to one release.
             if [[ "$(sed -n 3p "$ASSET.minisig")"$'\t' != *$'\t'"file:${ASSET##*/}"$'\t'* ]]; then
               echo "$ASSET.minisig does not name ${ASSET##*/} in its trusted comment" >&2
               exit 1
             fi
             minisign -V -q -P "$PUBLIC_KEY" -m "$ASSET" -x "$ASSET.minisig"
           done
+          echo "signed=true" >> "$GITHUB_OUTPUT"
         env:
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - if: steps.sign.outputs.signed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: signatures
           path: dist/*.minisig
@@ -347,26 +274,30 @@ jobs:
       # publishing a release that is missing it.
       - run: |
           if [[ "$CHANNEL" == nightly ]]; then
-            DMG="DBDelve-Nightly-$VERSION.dmg"
             SLUG=dbdelve-nightly
             TITLE="DBDelve Nightly $VERSION"
           else
-            DMG="DBDelve-$VERSION.dmg"
             SLUG=dbdelve
             TITLE="DBDelve $VERSION"
           fi
-          for ASSET in "$DMG" \
+          HAS_SIGS=false
+          if compgen -G "dist/*.minisig" > /dev/null; then
+            HAS_SIGS=true
+          fi
+          for ASSET in \
             "$SLUG-$VERSION-linux-x86_64.tar.gz" "$SLUG-$VERSION-x86_64.AppImage" \
-            "$SLUG-$VERSION-linux-aarch64.tar.gz" "$SLUG-$VERSION-aarch64.AppImage" \
             "$SLUG-$VERSION-windows-x86_64.zip" \
             "$SLUG-$VERSION-windows-x86_64-setup.exe"; do
-            for FILE in "$ASSET" "$ASSET.minisig"; do
-              if [[ ! -f "dist/$FILE" ]]; then
-                echo "no $FILE among the built assets" >&2
-                ls dist >&2
-                exit 1
-              fi
-            done
+            if [[ ! -f "dist/$ASSET" ]]; then
+              echo "no $ASSET among the built assets" >&2
+              ls dist >&2
+              exit 1
+            fi
+            if [[ "$HAS_SIGS" == true && ! -f "dist/$ASSET.minisig" ]]; then
+              echo "no $ASSET.minisig among the built assets" >&2
+              ls dist >&2
+              exit 1
+            fi
           done
           FLAGS=()
           [[ "$PRERELEASE" == true ]] && FLAGS+=(--prerelease)
@@ -376,122 +307,13 @@ jobs:
           # --target creates the tag on the commit that was built. A tag made
           # with github.token starts no other workflow run.
           gh release create "v$VERSION" dist/* --target "$GITHUB_SHA" \
-            --title "$TITLE" --generate-notes "${FLAGS[@]}" \
-            --notes "Missing something? [Request it or upvote others' ideas](https://github.com/ShayanAbbas1/dbdelve/discussions/42)."
+            --title "$TITLE" --generate-notes "${FLAGS[@]}"
         env:
           GH_TOKEN: ${{ github.token }}
           CHANNEL: ${{ needs.version.outputs.channel }}
           VERSION: ${{ needs.version.outputs.version }}
           PRERELEASE: ${{ needs.version.outputs.prerelease }}
           PREVIOUS: ${{ needs.version.outputs.previous }}
-
-  cask:
-    needs: [version, release]
-    # A stable pre-release is for testing the pipeline, and Homebrew users
-    # would get it as an ordinary update. A nightly has a cask of its own.
-    if: needs.version.outputs.channel == 'nightly' || needs.version.outputs.prerelease == 'false'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: macos
-
-      # TAP_TOKEN is a fine-grained PAT with contents: write on the tap alone.
-      # github.token cannot push to another repository.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ShayanAbbas1/homebrew-dbdelve
-          token: ${{ secrets.TAP_TOKEN }}
-          # The next step pushes to the tap, so the token has to stay persisted.
-          persist-credentials: true
-          path: tap
-
-      - if: needs.version.outputs.channel != 'nightly'
-        run: |
-          SHA="$(sha256sum "DBDelve-$VERSION.dmg" | cut -d' ' -f1)"
-          mkdir -p tap/Casks
-          # Rewritten whole rather than patched in place: two substitutions that
-          # have to agree are two chances for the version and the checksum to
-          # drift apart.
-          cat > tap/Casks/dbdelve.rb <<CASK
-          cask "dbdelve" do
-            version "$VERSION"
-            sha256 "$SHA"
-
-            url "https://github.com/ShayanAbbas1/dbdelve/releases/download/v#{version}/DBDelve-#{version}.dmg"
-            name "DBDelve"
-            desc "Fast, native, multi-engine database client"
-            homepage "https://github.com/ShayanAbbas1/dbdelve"
-
-            # The app updates itself, so Homebrew leaves upgrading it to the app.
-            auto_updates true
-            depends_on arch: :arm64
-            depends_on macos: :monterey
-
-            app "DBDelve.app"
-
-            # Ad-hoc signed and not notarized, so Gatekeeper refuses the app
-            # until its quarantine flag is cleared. Done here so a Homebrew
-            # install opens without the xattr command a manual one needs.
-            postflight_steps do
-              run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{appdir}}/DBDelve.app"]
-            end
-
-            # Lowercase: the app writes "dbdelve", and a zap spelled any other way
-            # silently removes nothing. Saved passwords live in the Keychain, which zap
-            # cannot reach at all.
-            zap trash: "~/Library/Application Support/dbdelve"
-          end
-          CASK
-          cd tap
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Casks/dbdelve.rb
-          git commit -m "DBDelve $VERSION"
-          git push
-        env:
-          VERSION: ${{ needs.version.outputs.version }}
-
-      # Stable's cask with Nightly's app, DMG and directories. The @ name is
-      # Homebrew's for another channel of the same app, and installs beside it.
-      - if: needs.version.outputs.channel == 'nightly'
-        run: |
-          SHA="$(sha256sum "DBDelve-Nightly-$VERSION.dmg" | cut -d' ' -f1)"
-          mkdir -p tap/Casks
-          cat > tap/Casks/dbdelve@nightly.rb <<CASK
-          cask "dbdelve@nightly" do
-            version "$VERSION"
-            sha256 "$SHA"
-
-            url "https://github.com/ShayanAbbas1/dbdelve/releases/download/v#{version}/DBDelve-Nightly-#{version}.dmg"
-            name "DBDelve Nightly"
-            desc "Fast, native, multi-engine database client"
-            homepage "https://github.com/ShayanAbbas1/dbdelve"
-
-            auto_updates true
-            depends_on arch: :arm64
-            depends_on macos: :monterey
-
-            app "DBDelve Nightly.app"
-
-            postflight_steps do
-              run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{appdir}}/DBDelve Nightly.app"]
-            end
-
-            zap trash: [
-              "~/Library/Application Support/dbdelve-nightly",
-              "~/Library/Logs/dbdelve-nightly",
-            ]
-          end
-          CASK
-          cd tap
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Casks/dbdelve@nightly.rb
-          git commit -m "DBDelve Nightly $VERSION"
-          git push
-        env:
-          VERSION: ${{ needs.version.outputs.version }}
 
   # Nightlies are not kept: the newest 14 stay, and older ones go with their
   # tags. Only nightly tags are matched, so a stable release is never touched.
