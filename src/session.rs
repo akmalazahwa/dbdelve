@@ -55,6 +55,65 @@ use crate::{
     workspace::SchemaExportDialog,
 };
 
+/// Environment classification for a connection profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ConnectionType {
+    #[default]
+    Development,
+    Production,
+    Test,
+}
+
+impl ConnectionType {
+    pub(crate) const ALL: [Self; 3] = [Self::Development, Self::Production, Self::Test];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Development => "Development",
+            Self::Production => "Production",
+            Self::Test => "Test",
+        }
+    }
+
+    pub(crate) fn badge(self) -> &'static str {
+        match self {
+            Self::Development => "DEV",
+            Self::Production => "PROD",
+            Self::Test => "TEST",
+        }
+    }
+
+    pub(crate) fn slug(self) -> &'static str {
+        match self {
+            Self::Development => "development",
+            Self::Production => "production",
+            Self::Test => "test",
+        }
+    }
+
+    pub(crate) fn from_slug(slug: &str) -> Option<Self> {
+        match slug {
+            "development" => Some(Self::Development),
+            "production" => Some(Self::Production),
+            "test" => Some(Self::Test),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_production(self) -> bool {
+        self == Self::Production
+    }
+}
+
+/// One statement executed inside an open transaction, with its optional
+/// savepoint so Production connections can roll back to a chosen point.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TransactionEntry {
+    pub(crate) sql: String,
+    pub(crate) savepoint: Option<String>,
+    pub(crate) failed: bool,
+}
+
 /// Asked by a keep-alive ping once it holds its session: whether the session
 /// is still free of the user's transaction.
 pub(crate) type IdleCheck = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -71,6 +130,7 @@ pub(crate) struct Profile {
     pub(crate) config: ConnectionConfig,
     pub(crate) color: Option<ConnectionColor>,
     pub(crate) mode: Mode,
+    pub(crate) connection_type: ConnectionType,
     /// What the connections tree shows of the server. Not
     /// part of `config`: changing it never reconnects.
     pub(crate) include: Include,
@@ -126,6 +186,11 @@ pub(crate) struct Profile {
     /// history file, `profiles.toml` or any log, since it is SQL text that
     /// ends with its session. Emptied with [`Profile::in_transaction`].
     pub(crate) transaction_statements: Vec<String>,
+    /// Richer per-statement record for the Transaction History popover,
+    /// carrying the savepoint name created before each statement when active.
+    pub(crate) transaction_entries: Vec<TransactionEntry>,
+    /// Monotonic counter for generated `_dbdelve_sp_<n>` savepoint names.
+    pub(crate) savepoint_counter: u64,
     /// How many submissions have set [`Self::in_transaction`] as they were
     /// sent. An end of the transaction is settled only when it lands, so one
     /// sent before this moved was overtaken on the session by the later
@@ -392,6 +457,10 @@ impl Profile {
             return false;
         }
         self.transaction_statements.clear();
+        self.transaction_entries.clear();
+        self.savepoint_counter = 0;
+        self.session.tx_history_open = false;
+        self.session.tx_history_selected = None;
         self.in_transaction = false;
         self.leave_manual()
     }
@@ -449,8 +518,12 @@ impl Profile {
                 let later = self
                     .transaction_statements
                     .split_off(since.min(self.transaction_statements.len()));
+                let later_entries = self
+                    .transaction_entries
+                    .split_off(since.min(self.transaction_entries.len()));
                 self.record_sent(sql, Some(true));
                 self.transaction_statements.extend(later);
+                self.transaction_entries.extend(later_entries);
                 self.transaction_aborted = false;
                 // An Auto prompt open over the pair was answered for the
                 // transaction it ended; the one it opened needs asking anew.
@@ -469,6 +542,11 @@ impl Profile {
             {
                 self.transaction_aborted |= failed_before_end(self.config.engine(), sql);
                 self.transaction_statements.push(sql.to_string());
+                self.transaction_entries.push(TransactionEntry {
+                    sql: sql.to_string(),
+                    savepoint: None,
+                    failed: true,
+                });
                 false
             }
             Some(_) => {
@@ -489,36 +567,65 @@ impl Profile {
     /// `None` appends only while one is open. Called before [`Profile::in_transaction`] is
     /// updated for the same submission, because it reads whether a
     /// transaction was open before it.
-    pub(crate) fn record_sent(&mut self, sql: &str, transaction: Option<bool>) {
+    pub(crate) fn next_savepoint_name(&mut self) -> String {
+        self.savepoint_counter += 1;
+        format!("_dbdelve_sp_{}", self.savepoint_counter)
+    }
+
+    pub(crate) fn record_sent_with_savepoint(
+        &mut self,
+        sql: &str,
+        transaction: Option<bool>,
+        savepoint: Option<String>,
+    ) {
+        let entry = |sql: String, sp: Option<String>| TransactionEntry {
+            sql,
+            savepoint: sp,
+            failed: false,
+        };
         match transaction {
-            Some(false) => self.transaction_statements.clear(),
-            // The record must hold everything the next COMMIT ends, so it
-            // restarts only when the open transaction really ended: none was
-            // open, this submission ends one before opening the next, or the
-            // engine commits at a BEGIN. Where that cannot be told, it
-            // appends: a list showing a statement already committed is wrong
-            // on the safe side, and one dropping a statement still to be
-            // committed is not.
+            Some(false) => {
+                self.transaction_statements.clear();
+                self.transaction_entries.clear();
+                self.savepoint_counter = 0;
+                self.session.tx_history_open = false;
+                self.session.tx_history_selected = None;
+            }
             Some(true) => {
                 let engine = self.config.engine();
                 if crate::sql::ends_transaction(engine, sql) {
-                    // Only what follows the last end belongs to the new
-                    // transaction: the `COMMIT;` Manual sends ahead of its
-                    // `BEGIN;` closed the one before.
                     let rest = crate::sql::after_last_end(engine, sql);
-                    self.transaction_statements = match rest.is_empty() {
-                        true => Vec::new(),
-                        false => vec![rest.to_string()],
-                    };
+                    self.savepoint_counter = 0;
+                    self.session.tx_history_selected = None;
+                    if rest.is_empty() {
+                        self.transaction_statements.clear();
+                        self.transaction_entries.clear();
+                    } else {
+                        self.transaction_statements = vec![rest.to_string()];
+                        self.transaction_entries = vec![entry(rest.to_string(), savepoint)];
+                    }
                 } else if !self.in_transaction || engine.begin_ends_open_transaction() {
+                    self.savepoint_counter = 0;
+                    self.session.tx_history_selected = None;
                     self.transaction_statements = vec![sql.to_string()];
+                    self.transaction_entries = vec![entry(sql.to_string(), savepoint)];
                 } else {
                     self.transaction_statements.push(sql.to_string());
+                    self.transaction_entries
+                        .push(entry(sql.to_string(), savepoint));
                 }
             }
-            None if self.in_transaction => self.transaction_statements.push(sql.to_string()),
+            None if self.in_transaction => {
+                self.transaction_statements.push(sql.to_string());
+                self.transaction_entries
+                    .push(entry(sql.to_string(), savepoint));
+            }
             None => {}
         }
+    }
+
+    pub(crate) fn record_sent(&mut self, sql: &str, transaction: Option<bool>) {
+        self.record_sent_with_savepoint(sql, transaction, None);
     }
 
     /// Why a queue of reads on this connection runs in turn rather than at
@@ -1113,6 +1220,8 @@ impl Profile {
             next_query_id: Some(self.session.next_query_id),
             color: self.color.map(|color| color.slug().to_string()),
             mode: Some(self.mode.slug().to_string()),
+            connection_type: (self.connection_type != ConnectionType::Development)
+                .then(|| self.connection_type.slug().to_string()),
             include_databases: self.include.databases.clone(),
             include_schemas: self.include.schemas.clone(),
             include_tables: self
@@ -1350,6 +1459,16 @@ pub(crate) struct Session {
     /// The question turning auto-commit back on asks while a transaction is
     /// open: commit it, roll it back, or leave it.
     pub(crate) auto_commit_prompt: Option<AutoCommitPrompt>,
+    /// Whether the DBeaver-style Transaction History popover is open.
+    pub(crate) tx_history_open: bool,
+    /// Selected 0-based index in `Profile::transaction_entries`.
+    pub(crate) tx_history_selected: Option<usize>,
+    /// Whether `Workspace::ensure_production_manual` already kicked off the
+    /// initial `BEGIN` for this connection generation.
+    pub(crate) production_begin_attempted: bool,
+    /// `(tab, entry_index)` waiting for a `ROLLBACK TO SAVEPOINT` to land so
+    /// `transaction_entries` / `transaction_statements` can be truncated.
+    pub(crate) pending_rollback_to: Option<(Tab, usize)>,
     /// The tab the Auto dialog's COMMIT or ROLLBACK is running in. Auto is
     /// read only once that statement lands, because the switch is not
     /// allowed to say Auto over a transaction the server still holds.
@@ -1989,6 +2108,10 @@ impl Session {
             pending_forget: None,
             resume_after: None,
             auto_commit_prompt: None,
+            tx_history_open: false,
+            tx_history_selected: None,
+            production_begin_attempted: false,
+            pending_rollback_to: None,
             auto_after_end: None,
             manual_after_begin: None,
             notice,
@@ -2726,6 +2849,9 @@ impl Session {
         self.pending_overwrite = None;
         self.pending_forget = None;
         self.auto_commit_prompt = None;
+        self.tx_history_open = false;
+        self.tx_history_selected = None;
+        self.pending_rollback_to = None;
         // A stopped statement must not survive a tab or profile switch and get
         // confirmed against a connection it was never aimed at.
         self.pending_run = None;

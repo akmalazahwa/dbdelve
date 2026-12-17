@@ -448,6 +448,11 @@ impl Workspace {
             mode: stored.mode.as_deref().map_or(Mode::default(), |slug| {
                 Mode::from_slug(slug).unwrap_or(Mode::ReadOnly)
             }),
+            connection_type: stored
+                .connection_type
+                .as_deref()
+                .and_then(crate::session::ConnectionType::from_slug)
+                .unwrap_or_default(),
             // A silenced kind this build cannot read is dropped, which only
             // means that kind still asks.
             // A file is a person's to edit: blanks are dropped and each list is
@@ -508,6 +513,8 @@ impl Workspace {
             autocommit_off: false,
             transaction_aborted: false,
             transaction_statements: Vec::new(),
+            transaction_entries: Vec::new(),
+            savepoint_counter: 0,
             transaction_sends: Arc::default(),
             transaction_in_flight: None,
             connected_script: String::new(),
@@ -589,6 +596,7 @@ impl Workspace {
             config,
             color,
             mode,
+            connection_type: crate::session::ConnectionType::default(),
             // Every way a profile is made starts unfiltered, for the same
             // reason it starts hidden: the lists are the owner's to write.
             include: Include::default(),
@@ -607,6 +615,8 @@ impl Workspace {
             autocommit_off: false,
             transaction_aborted: false,
             transaction_statements: Vec::new(),
+            transaction_entries: Vec::new(),
+            savepoint_counter: 0,
             transaction_sends: Arc::default(),
             transaction_in_flight: None,
             connected_script: String::new(),
@@ -1069,6 +1079,7 @@ impl Workspace {
         };
         let color = form.color;
         let mode = form.mode;
+        let connection_type = form.connection_type;
         let shortcuts = form.shortcuts.clone();
         let folds = form.folds.clone();
         let editing = form.editing.clone();
@@ -1172,6 +1183,15 @@ impl Workspace {
                 }
                 self.save_profile(&id, name, config, color, window, cx);
                 self.set_behaviour(&id, behaviour, cx);
+                if let Some(profile) = self.profiles.iter_mut().find(|profile| profile.id == id)
+                    && profile.connection_type != connection_type
+                {
+                    profile.connection_type = connection_type;
+                    if connection_type.is_production() {
+                        profile.session.production_begin_attempted = false;
+                    }
+                    self.remember_profiles(cx);
+                }
                 if self.group_of(&id) != project.as_deref()
                     && let Some(index) = self.profiles.iter().position(|profile| profile.id == id)
                 {
@@ -1184,7 +1204,9 @@ impl Workspace {
                 // Before `activate`, which starts the first connect: that
                 // connect has to read with the form's settings.
                 let id = self.profiles[index].id.clone();
+                self.profiles[index].connection_type = connection_type;
                 self.set_behaviour(&id, behaviour, cx);
+                self.remember_profiles(cx);
                 if shortcuts != Shortcuts::default() || !folds.is_empty() {
                     self.profiles[index].shortcuts = shortcuts;
                     self.profiles[index].folds = folds;
@@ -1930,9 +1952,12 @@ impl Workspace {
         profile.in_transaction = false;
         profile.autocommit_off = false;
         profile.transaction_statements.clear();
+        profile.transaction_entries.clear();
+        profile.savepoint_counter = 0;
         profile.transaction_in_flight = None;
         profile.session.auto_after_end = None;
         profile.session.manual_after_begin = None;
+        profile.session.production_begin_attempted = false;
         profile.session.refresh_on_connect = None;
         profile.session_changed = false;
         profile.session.clear_prompts();
@@ -2586,9 +2611,12 @@ impl Workspace {
         profile.in_transaction = false;
         profile.autocommit_off = false;
         profile.transaction_statements.clear();
+        profile.transaction_entries.clear();
+        profile.savepoint_counter = 0;
         profile.transaction_in_flight = None;
         profile.session.auto_after_end = None;
         profile.session.manual_after_begin = None;
+        profile.session.production_begin_attempted = false;
         profile.session.refresh_on_connect = None;
         // The transaction it was holding died with the session, and silently
         // opening another on a connection the user has just watched drop is
@@ -2798,6 +2826,16 @@ impl Workspace {
                         let sentence = reported.sentence();
                         profile.session.notice = Some(sentence.clone());
                         workspace.clear_notice_later(id.clone(), generation, sentence, cx);
+                    }
+                    if profile.connection_type.is_production()
+                        && profile.config.engine().begins_transaction().is_none()
+                        && matches!(profile.state, ProfileState::Connected(_))
+                        && profile.session.notice.is_none()
+                    {
+                        profile.session.notice = Some(format!(
+                            "{} does not support cross-statement transactions; Production manual-commit lock is unavailable.",
+                            profile.config.engine().label()
+                        ));
                     }
                     if unpicked.is_some() {
                         workspace.remember_profiles(cx);

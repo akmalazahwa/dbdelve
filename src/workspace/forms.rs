@@ -1276,6 +1276,27 @@ impl Workspace {
                     .into_any_element(),
             );
         }
+        let types = crate::session::ConnectionType::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(index, kind)| {
+                ui::segmented_choice(
+                    ("connection-type", index),
+                    kind.label(),
+                    kind == form.connection_type,
+                    true,
+                    t,
+                )
+                .on_click(cx.listener(move |workspace, _, _, cx| {
+                    if let Some(form) = &mut workspace.form {
+                        form.connection_type = kind;
+                        cx.notify();
+                    }
+                }))
+            });
+        behaviour.push(
+            ui::option_row("Type", None, ui::segmented(t).children(types), t).into_any_element(),
+        );
         // The colour only ever labels a connection, so nothing here can make
         // the form invalid and nothing has to move focus.
         let swatches = std::iter::once(None)
@@ -3223,6 +3244,205 @@ impl Workspace {
                                         ),
                                         t,
                                     )
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// DBeaver-style Transaction History dialog/popover for Production
+    /// connections: lists every statement in the open transaction with its
+    /// query counter and lets the user roll back to a selected savepoint.
+    pub(crate) fn render_tx_history(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = popup_theme(cx);
+        let profile = self.profile()?;
+        if !profile.session.tx_history_open || !profile.in_transaction {
+            return None;
+        }
+        let syntax = profile.config.engine().syntax();
+        let entries = &profile.transaction_entries;
+        let selected = profile.session.tx_history_selected;
+        let failed = profile.transaction_failed();
+        let can_rollback_selected = selected
+            .and_then(|i| entries.get(i))
+            .is_some_and(|entry| entry.savepoint.is_some());
+        let highlight = cx.theme().highlight_theme.clone();
+        let code = fonts(cx).editor.clone();
+        let close = cx.entity().downgrade();
+        let rollback_all = close.clone();
+        let rollback_selected = close.clone();
+        let commit = close.clone();
+
+        let list = if entries.is_empty() {
+            div()
+                .p(px(layout::SPACE_SM))
+                .rounded(px(layout::RADIUS_CONTROL))
+                .bg(t.surface)
+                .text_size(px(layout::chrome(layout::TEXT_SM)))
+                .text_color(t.text_muted)
+                .child("No statements executed in this transaction yet.")
+                .into_any_element()
+        } else {
+            div()
+                .id("tx-history-list")
+                .max_h(px(layout::DIALOG_TEXT_MAX_HEIGHT))
+                .overflow_y_scroll()
+                .p(px(layout::SPACE_SM))
+                .flex()
+                .flex_col()
+                .gap(px(layout::SPACE_XS))
+                .rounded(px(layout::RADIUS_CONTROL))
+                .bg(t.surface)
+                .font_family(code)
+                .text_size(px(layout::chrome(layout::TEXT_SM)))
+                .text_color(t.text)
+                .children(entries.iter().enumerate().map(|(i, entry)| {
+                    let is_selected = selected == Some(i);
+                    let select = cx.entity().downgrade();
+                    let mut row = div()
+                        .id(("tx-history-entry", i))
+                        .debug_selector(move || format!("tx-history-entry-{i}"))
+                        .px(px(layout::SPACE_SM))
+                        .py(px(layout::SPACE_XS))
+                        .rounded(px(layout::RADIUS_CONTROL))
+                        .cursor_pointer()
+                        .flex()
+                        .items_start()
+                        .gap(px(layout::SPACE_SM))
+                        .bg(if is_selected {
+                            t.hover
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .on_click(move |_, _, cx| {
+                            _ = select.update(cx, |workspace, cx| {
+                                workspace.select_tx_history_entry(i, cx);
+                            });
+                        })
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(t.text_faint)
+                                .child(format!("#{}", i + 1)),
+                        )
+                        .child(
+                            div().flex_1().min_w_0().children(
+                                code_lines(&entry.sql, syntax, &highlight)
+                                    .into_iter()
+                                    .map(|line| div().child(line)),
+                            ),
+                        );
+                    if entry.savepoint.is_some() {
+                        row = row.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(layout::chrome(layout::TEXT_XS)))
+                                .text_color(t.text_faint)
+                                .child("sp"),
+                        );
+                    }
+                    row
+                }))
+                .into_any_element()
+        };
+
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    dialog(t)
+                        .child(section_label(
+                            t,
+                            format!("Transaction History ({})", entries.len()),
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(layout::chrome(layout::TEXT_SM)))
+                                .text_color(t.text_muted)
+                                .child(
+                                    "Select a statement to roll back to its savepoint, or commit / roll back the entire transaction.",
+                                ),
+                        )
+                        .child(list)
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap(px(layout::SPACE_SM))
+                                .child(
+                                    button(
+                                        "close-tx-history",
+                                        "Close",
+                                        Tone::Quiet,
+                                        Control::Standard,
+                                        t,
+                                    )
+                                    .on_click(move |_, _, cx| {
+                                        _ = close.update(cx, |workspace, cx| {
+                                            workspace.toggle_tx_history(cx);
+                                        });
+                                    }),
+                                )
+                                .child(
+                                    button(
+                                        "rollback-all-tx-history",
+                                        "Roll back all",
+                                        Tone::Quiet,
+                                        Control::Standard,
+                                        t,
+                                    )
+                                    .on_click(move |_, window, cx| {
+                                        _ = rollback_all.update(cx, |workspace, cx| {
+                                            workspace.toggle_tx_history(cx);
+                                            workspace.rollback_transaction(
+                                                &RollbackTransaction,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                                )
+                                .children((can_rollback_selected).then(|| {
+                                    let idx = selected.unwrap_or(0);
+                                    button(
+                                        "rollback-selected-tx-history",
+                                        format!("Roll back to #{}", idx + 1),
+                                        Tone::Quiet,
+                                        Control::Standard,
+                                        t,
+                                    )
+                                    .on_click(move |_, window, cx| {
+                                        _ = rollback_selected.update(cx, |workspace, cx| {
+                                            workspace.rollback_to_transaction_entry(
+                                                idx, window, cx,
+                                            );
+                                        });
+                                    })
+                                }))
+                                .children((!failed).then(|| {
+                                    button(
+                                        "commit-tx-history",
+                                        "Commit",
+                                        Tone::Primary,
+                                        Control::Standard,
+                                        t,
+                                    )
+                                    .on_click(move |_, window, cx| {
+                                        _ = commit.update(cx, |workspace, cx| {
+                                            workspace.toggle_tx_history(cx);
+                                            workspace.commit_transaction(
+                                                &CommitTransaction,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    })
                                 })),
                         ),
                 )

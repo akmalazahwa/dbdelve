@@ -22,7 +22,9 @@ use crate::{
         proxy::{self, Proxy, ProxyKind},
     },
     explorer::Shortcuts,
-    session::{Behaviour, Depth, MAX_IDLE_TIMEOUT, MAX_KEEP_ALIVE, MIN_KEEP_ALIVE, Profile},
+    session::{
+        Behaviour, ConnectionType, Depth, MAX_IDLE_TIMEOUT, MAX_KEEP_ALIVE, MIN_KEEP_ALIVE, Profile,
+    },
     sql::Mode,
     theme::ConnectionColor,
     ui::Status,
@@ -57,6 +59,7 @@ pub(crate) struct ConnectionForm {
     pub(crate) driver: Driver,
     pub(crate) name: Entity<InputState>,
     pub(crate) color: Option<ConnectionColor>,
+    pub(crate) connection_type: ConnectionType,
     /// What the connection will be allowed to do once it exists. Read only on
     /// creation -- `Workspace::set_mode` is the one place it changes once a
     /// profile is connecting, and it pushes into that profile's live grids,
@@ -727,6 +730,7 @@ impl ConnectionForm {
             driver: config.map_or(Driver::BuiltIn, |config| config.target().driver),
             name,
             color: None,
+            connection_type: ConnectionType::default(),
             mode: starting_mode(None),
             path,
             connection,
@@ -859,6 +863,7 @@ impl ConnectionForm {
         form.name.update(cx, |name, cx| {
             name.set_value(profile.name.clone(), window, cx);
         });
+        form.connection_type = profile.connection_type;
         form.auto_name = default_profile_name(&profile.config);
         for secret in [&form.password, &form.ssh_passphrase, &form.proxy_password] {
             secret.update(cx, |secret, cx| {
@@ -924,6 +929,7 @@ impl ConnectionForm {
             );
         });
         form.mode = starting_mode(Some(profile.mode));
+        form.connection_type = profile.connection_type;
         form.shortcuts = profile.shortcuts.duplicated();
         form.folds = profile.folds.clone();
         form.name.update(cx, |input, cx| {

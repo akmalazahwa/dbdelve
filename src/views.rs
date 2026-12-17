@@ -3847,7 +3847,12 @@ pub(crate) fn render_transaction(
         return None;
     }
     let t = *theme(cx);
-    let (auto_commit, open) = (profile.auto_commit, profile.in_transaction);
+    let (auto_commit, open, is_production) = (
+        profile.auto_commit,
+        profile.in_transaction,
+        profile.connection_type.is_production(),
+    );
+    let tx_count = profile.transaction_entries.len();
     // Only Roll back ends a failed transaction: a COMMIT would roll it back.
     let failed = profile.transaction_failed();
     let mut control = div()
@@ -3860,8 +3865,19 @@ pub(crate) fn render_transaction(
                 .text_size(px(layout::chrome(layout::TEXT_SM)))
                 .text_color(t.text_faint)
                 .child("Tx"),
-        )
-        .children([(true, "Auto"), (false, "Manual")].map(|(choice, label)| {
+        );
+    if is_production {
+        control = control.child(choice_chip(
+            ("auto-commit", 0usize),
+            "Manual",
+            true,
+            cx,
+            move |workspace, window, cx| {
+                workspace.toggle_auto_commit(&ToggleAutoCommit, window, cx);
+            },
+        ));
+    } else {
+        control = control.children([(true, "Auto"), (false, "Manual")].map(|(choice, label)| {
             choice_chip(
                 ("auto-commit", choice as usize),
                 label,
@@ -3879,6 +3895,7 @@ pub(crate) fn render_transaction(
                 },
             )
         }));
+    }
     if open {
         control = control
             .child(
@@ -3914,7 +3931,19 @@ pub(crate) fn render_transaction(
                 .on_click(cx.listener(|workspace, _: &ClickEvent, window, cx| {
                     workspace.rollback_transaction(&RollbackTransaction, window, cx);
                 })),
-            );
+            )
+            .children(is_production.then(|| {
+                button(
+                    "tx-history",
+                    format!("History ({tx_count})"),
+                    Tone::Quiet,
+                    Control::Compact,
+                    t,
+                )
+                .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
+                    workspace.toggle_tx_history(cx);
+                }))
+            }));
     }
     Some(control.into_any_element())
 }

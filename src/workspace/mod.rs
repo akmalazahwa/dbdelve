@@ -2073,6 +2073,9 @@ impl Render for Workspace {
         } else {
             self.begin_welcome(cx);
         }
+        if self.form.is_none() {
+            self.ensure_production_manual(window, cx);
+        }
         if self.form.is_some() {
             return div()
                 .id("connection-form")
@@ -3085,44 +3088,47 @@ impl Render for Workspace {
                     .child(titlebar(
                         t,
                         profile.color.filter(|_| self.settings.color_titlebar),
-                        std::iter::once({
-                            let mode = profile.mode;
-                            let silenced = profile
-                                .confirmed
-                                .iter()
-                                .map(|kind| kind.label())
-                                .chain(profile.confirmed_stale.then_some("stale rows"))
-                                .collect::<Vec<_>>();
-                            ui::mode_pill(t, mode)
-                                .dropdown_menu(move |menu, _, _| {
-                                    let menu = Mode::ALL.into_iter().fold(menu, |menu, option| {
-                                        menu.menu_with_check(
-                                            option.label(),
-                                            option == mode,
-                                            Box::new(SetMode { mode: option }),
-                                        )
-                                    });
-                                    // Absent unless this connection has actually
-                                    // silenced something: suppression is per
-                                    // connection, so the way back out belongs on the
-                                    // connection, and one it never asked to reset is
-                                    // one entry with nothing to do.
-                                    if silenced.is_empty() {
-                                        menu
-                                    } else {
-                                        menu.separator().menu(
-                                            format!(
-                                                "Reset silenced confirmations ({})",
-                                                silenced.join(", ")
-                                            ),
-                                            Box::new(ResetConfirmations),
-                                        )
-                                    }
-                                })
-                                .into_any_element()
-                        })
-                        .chain(update_pill)
-                        .collect(),
+                        ui::connection_type_pill(t, profile.connection_type)
+                            .into_iter()
+                            .chain(std::iter::once({
+                                let mode = profile.mode;
+                                let silenced = profile
+                                    .confirmed
+                                    .iter()
+                                    .map(|kind| kind.label())
+                                    .chain(profile.confirmed_stale.then_some("stale rows"))
+                                    .collect::<Vec<_>>();
+                                ui::mode_pill(t, mode)
+                                    .dropdown_menu(move |menu, _, _| {
+                                        let menu =
+                                            Mode::ALL.into_iter().fold(menu, |menu, option| {
+                                                menu.menu_with_check(
+                                                    option.label(),
+                                                    option == mode,
+                                                    Box::new(SetMode { mode: option }),
+                                                )
+                                            });
+                                        // Absent unless this connection has actually
+                                        // silenced something: suppression is per
+                                        // connection, so the way back out belongs on the
+                                        // connection, and one it never asked to reset is
+                                        // one entry with nothing to do.
+                                        if silenced.is_empty() {
+                                            menu
+                                        } else {
+                                            menu.separator().menu(
+                                                format!(
+                                                    "Reset silenced confirmations ({})",
+                                                    silenced.join(", ")
+                                                ),
+                                                Box::new(ResetConfirmations),
+                                            )
+                                        }
+                                    })
+                                    .into_any_element()
+                            }))
+                            .chain(update_pill)
+                            .collect(),
                         [
                             icon_button(
                                 "toggle-sidebar",
@@ -3184,6 +3190,7 @@ impl Render for Workspace {
                             ("forget-file", self.render_forget_file(cx)),
                             ("schema-export", self.render_schema_export(cx)),
                             ("end-transaction", self.render_end_transaction(cx)),
+                            ("tx-history", self.render_tx_history(cx)),
                             ("about", self.render_about(cx)),
                             ("import-choice", self.render_import_choice(cx)),
                             // Below the quit question, which its Restart can raise:

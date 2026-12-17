@@ -2687,6 +2687,7 @@ impl Workspace {
         let mut published = None;
         // Not a bound tab's: what it leaves is left on the session of its
         // database, which is not the profile's own.
+        let mut pre_savepoint_sql: Option<String> = None;
         if !generated
             && binding.is_none()
             && let Some(profile) = self.issued_to(&id, generation)
@@ -2732,7 +2733,26 @@ impl Workspace {
                     since,
                 ));
             } else {
-                profile.record_sent(&sql, leaves.transaction);
+                let upper = sql.trim_start().to_ascii_uppercase();
+                let is_sp_cmd = upper.starts_with("SAVEPOINT")
+                    || upper.starts_with("SAVE TRANSACTION")
+                    || upper.starts_with("RELEASE");
+                let sp_name = (profile.connection_type.is_production()
+                    && !profile.auto_commit
+                    && profile.in_transaction
+                    && !profile.transaction_failed()
+                    && !alongside
+                    && !role_change
+                    && !is_sp_cmd
+                    && !sql::rolls_back_to_savepoint(engine, &sql)
+                    && leaves.transaction.is_none())
+                .then(|| {
+                    let name = profile.next_savepoint_name();
+                    pre_savepoint_sql = engine.savepoint_sql(&name);
+                    pre_savepoint_sql.as_ref().map(|_| name)
+                })
+                .flatten();
+                profile.record_sent_with_savepoint(&sql, leaves.transaction, sp_name);
                 if let Some(open) = leaves.transaction {
                     if open && !profile.in_transaction {
                         profile.transaction_aborted = false;
@@ -2969,7 +2989,12 @@ impl Workspace {
                     connection.query_bound(binding.schema.as_deref(), &sql, &cancel, fetch)
                 }
                 (None, false, false, Some(_)) => connection.query_unplaced(&sql, &cancel, fetch),
-                (None, false, false, None) => connection.query(&sql, &cancel, fetch),
+                (None, false, false, None) => {
+                    if let Some(sp_sql) = &pre_savepoint_sql {
+                        let _ = connection.query(sp_sql, &cancel, crate::db::Fetch::All);
+                    }
+                    connection.query(&sql, &cancel, fetch)
+                }
                 (None, false, true, _) => {
                     connection.query_alongside(&sql, &cancel, fetch, read_only)
                 }
@@ -3353,6 +3378,18 @@ impl Workspace {
                             left_manual = profile.ended_by_server(sent_at);
                         }
                         let ended_by_server = error.is_some_and(crate::db::transaction_rolled_back);
+                        if let Some((rb_tab, rb_index)) = profile.session.pending_rollback_to
+                            && rb_tab == tab
+                        {
+                            profile.session.pending_rollback_to = None;
+                            if error.is_none() {
+                                profile.transaction_entries.truncate(rb_index);
+                                profile.transaction_statements.truncate(rb_index);
+                            }
+                        }
+                        if left_manual && profile.connection_type.is_production() {
+                            profile.session.production_begin_attempted = false;
+                        }
                         if left_manual && profile.session.auto_after_end != Some(tab) {
                             profile.session.notice = Some(
                                 match ended_by_server {

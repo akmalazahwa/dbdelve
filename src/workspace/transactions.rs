@@ -87,11 +87,12 @@ impl Workspace {
         if let Some(profile) = self.profile_mut() {
             profile.session.auto_commit_prompt = None;
         }
-        let Some((auto_commit, open, engine)) = self.profile().map(|profile| {
+        let Some((auto_commit, open, engine, is_production)) = self.profile().map(|profile| {
             (
                 profile.auto_commit,
                 profile.in_transaction,
                 profile.config.engine(),
+                profile.connection_type.is_production(),
             )
         }) else {
             return;
@@ -105,6 +106,13 @@ impl Workspace {
         };
 
         if !auto_commit {
+            if is_production {
+                self.note(
+                    "Production connections are locked to Manual commit.".into(),
+                    cx,
+                );
+                return;
+            }
             // Turning it back on has to end an open transaction to mean
             // anything, and dbdelve does not get to pick between committing
             // and discarding the user's work, so it asks. Refusing instead
@@ -163,6 +171,82 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.end_transaction("ROLLBACK", true, window, cx);
+    }
+
+    /// Automatically open Manual commit mode on a connected Production profile
+    /// whose engine supports cross-statement transactions.
+    pub(crate) fn ensure_production_manual(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let should_begin = self.profile().is_some_and(|profile| {
+            profile.connection_type.is_production()
+                && profile.auto_commit
+                && !profile.in_transaction
+                && !profile.session.production_begin_attempted
+                && profile.connection().is_some()
+                && profile.config.engine().begins_transaction().is_some()
+        });
+        if !should_begin {
+            return;
+        }
+        if let Some(profile) = self.profile_mut() {
+            profile.session.production_begin_attempted = true;
+        }
+        self.toggle_auto_commit(&ToggleAutoCommit, window, cx);
+    }
+
+    pub(crate) fn toggle_tx_history(&mut self, cx: &mut Context<Self>) {
+        if let Some(profile) = self.profile_mut() {
+            profile.session.tx_history_open = !profile.session.tx_history_open;
+            if !profile.session.tx_history_open {
+                profile.session.tx_history_selected = None;
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn select_tx_history_entry(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(profile) = self.profile_mut() {
+            profile.session.tx_history_selected =
+                (profile.session.tx_history_selected != Some(index)).then_some(index);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn rollback_to_transaction_entry(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((engine, sp_name)) = self.profile().and_then(|profile| {
+            let entry = profile.transaction_entries.get(index)?;
+            let sp = entry.savepoint.clone()?;
+            Some((profile.config.engine(), sp))
+        }) else {
+            self.note(
+                "No savepoint is available for the selected statement.".into(),
+                cx,
+            );
+            return;
+        };
+        let Some(rollback_sql) = engine.rollback_to_savepoint_sql(&sp_name) else {
+            self.note(
+                format!("{} does not support savepoints.", engine.label()),
+                cx,
+            );
+            return;
+        };
+        if let Some(profile) = self.profile_mut() {
+            profile.session.tx_history_open = false;
+            profile.session.tx_history_selected = None;
+        }
+        let sent = self.run_in_buffer(rollback_sql, window, cx);
+        if sent
+            && let Some(profile) = self.profile_mut()
+            && let Some(tab) = profile.session.active_query_tab()
+        {
+            profile.session.pending_rollback_to = Some((Tab::Query(tab.id), index));
+        }
+        cx.notify();
     }
 
     /// Close the open transaction, and open the next one where the user has

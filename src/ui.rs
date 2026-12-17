@@ -301,6 +301,34 @@ pub(crate) fn mode_pill(t: Theme, mode: Mode) -> Button {
         )
 }
 
+/// Environment badge drawn in the titlebar for `Production` and `Test`
+/// connections (`Development` is the unmarked default).
+pub(crate) fn connection_type_pill(
+    t: Theme,
+    kind: crate::session::ConnectionType,
+) -> Option<AnyElement> {
+    let color = match kind {
+        crate::session::ConnectionType::Development => return None,
+        crate::session::ConnectionType::Production => ConnectionColor::Red,
+        crate::session::ConnectionType::Test => ConnectionColor::Orange,
+    };
+    Some(
+        div()
+            .id("connection-type-badge")
+            .px(px(layout::SPACE_SM))
+            .h(px(Control::Compact.height()))
+            .flex()
+            .items_center()
+            .rounded(px(layout::RADIUS_CONTROL))
+            .bg(color.chip(t))
+            .text_size(px(layout::chrome(layout::TEXT_XS)))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(t.text)
+            .child(kind.badge())
+            .into_any_element(),
+    )
+}
+
 /// A newer release, quiet at the far end of the titlebar: news, not an alarm.
 /// It reads as the update's progress while one is being installed.
 pub(crate) fn update_pill(t: Theme, label: String) -> Button {

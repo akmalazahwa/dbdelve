@@ -147,6 +147,10 @@ pub struct StoredProfile {
     /// the file.
     #[serde(default)]
     pub mode: Option<String>,
+    /// `session::ConnectionType::slug()`. Absent is a profile written before
+    /// connection types existed, and reads back as Development.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_type: Option<String>,
     /// `sql::Destructive::slug()`, for the kinds whose confirmation this
     /// connection has silenced. Per connection and per kind: silencing DROP on
     /// a scratch database says nothing about whether you want to be asked on
@@ -3980,6 +3984,7 @@ user = "shayan"
                 next_query_id: Some(1),
                 color: None,
                 mode: Some("full".into()),
+                connection_type: None,
                 confirmed: vec!["drop".into(), "truncate".into()],
                 open_query: None,
                 ssm: None,
@@ -4056,6 +4061,7 @@ user = "shayan"
             next_query_id: Some(7),
             color: None,
             mode: None,
+            connection_type: None,
             confirmed: Vec::new(),
             open_query: Some("daily".into()),
             ssm: None,
@@ -4220,6 +4226,7 @@ open_objects = []
             next_query_id: Some(0),
             color: None,
             mode: None,
+            connection_type: None,
             confirmed: Vec::new(),
             open_query: None,
             ssm: None,
@@ -5405,6 +5412,7 @@ folder = "Hot"
             next_query_id: Some(0),
             color: Some(ConnectionColor::Purple.slug().to_string()),
             mode: None,
+            connection_type: None,
             confirmed: Vec::new(),
             open_query: None,
             ssm: None,
@@ -5508,6 +5516,7 @@ folder = "Hot"
             next_query_id: Some(7),
             color: None,
             mode: None,
+            connection_type: None,
             confirmed: Vec::new(),
             open_query: None,
             ssm: None,
@@ -5597,6 +5606,7 @@ folder = "Hot"
             next_query_id: Some(1),
             color: None,
             mode: None,
+            connection_type: None,
             confirmed: Vec::new(),
             open_query: None,
             ssm: None,
@@ -5732,6 +5742,7 @@ open_objects = []
             next_query_id: Some(7),
             color: None,
             mode: None,
+            connection_type: None,
             confirmed: Vec::new(),
             open_query: None,
             ssm: None,
@@ -5900,6 +5911,7 @@ open_objects = []
                     next_query_id: Some(2),
                     color: None,
                     mode: None,
+                    connection_type: None,
                     confirmed: Vec::new(),
                     open_query: None,
                     ssm: None,
@@ -5956,6 +5968,7 @@ open_objects = []
                     next_query_id: None,
                     color: None,
                     mode: None,
+                    connection_type: None,
                     confirmed: Vec::new(),
                     open_query: None,
                     ssm: None,
@@ -6863,6 +6876,7 @@ active = true
             next_query_id: Some(7),
             color: None,
             mode: None,
+            connection_type: None,
             confirmed: Vec::new(),
             open_query: Some("daily".into()),
             ssm: None,
@@ -7524,6 +7538,7 @@ name = \"accounts\"
             next_query_id: Some(0),
             color: None,
             mode: None,
+            connection_type: None,
             confirmed: Vec::new(),
             open_query: None,
             ssm: None,
@@ -7669,6 +7684,7 @@ name = \"accounts\"
             next_query_id: Some(0),
             color: None,
             mode: None,
+            connection_type: None,
             confirmed: Vec::new(),
             open_query: None,
             ssm: None,
@@ -7744,6 +7760,26 @@ name = \"accounts\"
         assert_ne!(
             object_grid_key("a", "b", "c"),
             object_grid_key("a.b", "c", "")
+        );
+    }
+
+    #[test]
+    fn connection_type_round_trips_and_omits_when_none() {
+        let mut profile = a_stored_profile();
+        profile.connection_type = Some("production".into());
+        let text = toml::to_string_pretty(&ProfileFile {
+            fonts: None,
+            active: None,
+            settings: None,
+            projects: Vec::new(),
+            profiles: vec![profile.clone()],
+        })
+        .expect("profiles must encode");
+        assert!(text.contains("connection_type = \"production\""));
+        let decoded: ProfileFile = toml::from_str(&text).expect("profiles must decode");
+        assert_eq!(
+            decoded.profiles[0].connection_type.as_deref(),
+            Some("production")
         );
     }
 }

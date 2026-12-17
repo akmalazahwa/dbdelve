@@ -735,6 +735,38 @@ impl Engine {
         matches!(self, Self::MySql | Self::MariaDb)
     }
 
+    /// Statement that creates a named savepoint inside an open transaction.
+    pub fn savepoint_sql(self, name: &str) -> Option<String> {
+        match self {
+            Self::Postgres
+            | Self::MySql
+            | Self::MariaDb
+            | Self::Sqlite
+            | Self::Turso
+            | Self::DuckDb => Some(format!("SAVEPOINT {name}")),
+            Self::SqlServer => Some(format!("SAVE TRANSACTION {name}")),
+            Self::Snowflake | Self::MongoDb | Self::Redis | Self::ClickHouse | Self::Generic => {
+                None
+            }
+        }
+    }
+
+    /// Statement that rolls back to a named savepoint inside an open transaction.
+    pub fn rollback_to_savepoint_sql(self, name: &str) -> Option<String> {
+        match self {
+            Self::Postgres
+            | Self::MySql
+            | Self::MariaDb
+            | Self::Sqlite
+            | Self::Turso
+            | Self::DuckDb => Some(format!("ROLLBACK TO SAVEPOINT {name}")),
+            Self::SqlServer => Some(format!("ROLLBACK TRANSACTION {name}")),
+            Self::Snowflake | Self::MongoDb | Self::Redis | Self::ClickHouse | Self::Generic => {
+                None
+            }
+        }
+    }
+
     /// Whether text dbdelve cannot read opens a transaction at a `BEGIN
     /// TRAN` anywhere in it, and never at a bare `BEGIN`. SQL Server only: a
     /// T-SQL batch needs no `;` between statements, so one starting `SET
@@ -8652,5 +8684,31 @@ mod tests {
             "a connection of its own has none"
         );
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn savepoint_sql_matches_engine_capabilities() {
+        assert_eq!(
+            Engine::Postgres.savepoint_sql("sp_1").as_deref(),
+            Some("SAVEPOINT sp_1")
+        );
+        assert_eq!(
+            Engine::Postgres
+                .rollback_to_savepoint_sql("sp_1")
+                .as_deref(),
+            Some("ROLLBACK TO SAVEPOINT sp_1")
+        );
+        assert_eq!(
+            Engine::SqlServer.savepoint_sql("sp_1").as_deref(),
+            Some("SAVE TRANSACTION sp_1")
+        );
+        assert_eq!(
+            Engine::SqlServer
+                .rollback_to_savepoint_sql("sp_1")
+                .as_deref(),
+            Some("ROLLBACK TRANSACTION sp_1")
+        );
+        assert_eq!(Engine::ClickHouse.savepoint_sql("sp_1"), None);
+        assert_eq!(Engine::MongoDb.rollback_to_savepoint_sql("sp_1"), None);
     }
 }
