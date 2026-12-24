@@ -137,7 +137,7 @@ impl Workspace {
         // Manual only once its `BEGIN` is on its way: one refused before it
         // ran opened nothing, and a switch reading Manual over a session
         // still autocommitting would let the next write commit unasked.
-        let sent = open || self.run_in_buffer(begin.to_string(), window, cx);
+        let sent = open || self.run_transaction_control(begin.to_string(), window, cx);
         if !sent {
             self.note(
                 format!("The {begin} was not sent, so auto-commit is still on."),
@@ -239,7 +239,7 @@ impl Workspace {
             profile.session.tx_history_open = false;
             profile.session.tx_history_selected = None;
         }
-        let sent = self.run_in_buffer(rollback_sql, window, cx);
+        let sent = self.run_transaction_control(rollback_sql, window, cx);
         if sent
             && let Some(profile) = self.profile_mut()
             && let Some(tab) = profile.session.active_query_tab()
@@ -312,7 +312,7 @@ impl Workspace {
             Some(begin) => format!("{verb};\n\n{begin};"),
             None => verb.to_string(),
         };
-        Some(self.run_in_buffer(statement, window, cx))
+        Some(self.run_transaction_control(statement, window, cx))
     }
 
     /// The Auto dialog's answer: end the open transaction with a plain
@@ -438,6 +438,57 @@ impl Workspace {
             cx.notify();
         }
         asked
+    }
+
+    /// Run transaction control directly on `Production` connections without
+    /// appending SQL text to the editor buffer (`AGENTS.md` hard rule 1
+    /// exception); elsewhere append it to the buffer first and run from there.
+    fn run_transaction_control(
+        &mut self,
+        statement: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self
+            .profile()
+            .is_some_and(|profile| profile.connection_type.is_production())
+        {
+            self.run_directly(statement, window, cx)
+        } else {
+            self.run_in_buffer(statement, window, cx)
+        }
+    }
+
+    /// Execute a transaction control statement directly through
+    /// `execute_and_then` without modifying the SQL editor buffer.
+    fn run_directly(
+        &mut self,
+        statement: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self
+            .profile()
+            .and_then(|profile| profile.session.active_query_tab())
+            .is_none_or(|tab| tab.binding.is_some())
+        {
+            self.new_query(&NewQuery, window, cx);
+        }
+        let Some(tab) = self
+            .profile()
+            .and_then(|profile| profile.session.active_query_tab())
+        else {
+            return false;
+        };
+        let id = tab.id;
+        let running = |workspace: &Self| {
+            workspace
+                .profile()
+                .is_some_and(|profile| profile.session.running(Tab::Query(id)))
+        };
+        let was_running = running(self);
+        self.execute_and_then(statement, Tab::Query(id), None, true, None, cx);
+        !was_running && running(self)
     }
 
     /// Append `statement` to the buffer in front and run it from there.

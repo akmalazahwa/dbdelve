@@ -3311,7 +3311,7 @@ impl Workspace {
                         .items_start()
                         .gap(px(layout::SPACE_SM))
                         .bg(if is_selected {
-                            t.hover
+                            gpui::Hsla::from(t.element_hover)
                         } else {
                             gpui::transparent_black()
                         })
@@ -3359,7 +3359,7 @@ impl Workspace {
                     dialog(t)
                         .child(section_label(
                             t,
-                            format!("Transaction History ({})", entries.len()),
+                            &format!("Transaction History ({})", entries.len()),
                         ))
                         .child(
                             div()

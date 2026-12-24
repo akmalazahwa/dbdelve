@@ -2991,7 +2991,7 @@ impl Workspace {
                 (None, false, false, Some(_)) => connection.query_unplaced(&sql, &cancel, fetch),
                 (None, false, false, None) => {
                     if let Some(sp_sql) = &pre_savepoint_sql {
-                        let _ = connection.query(sp_sql, &cancel, crate::db::Fetch::All);
+                        let _ = connection.query(sp_sql, &cancel, crate::db::Fetch::default());
                     }
                     connection.query(&sql, &cancel, fetch)
                 }

@@ -32534,6 +32534,93 @@ fn a_begin_inside_an_open_transaction_keeps_its_statements_unless_the_transactio
 }
 
 #[gpui::test]
+fn production_transaction_controls_run_without_writing_to_the_buffer(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_a_writable_t(cx);
+        let editor_text = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, cx| {
+                workspace
+                    .profile()
+                    .unwrap()
+                    .session
+                    .active_query_tab()
+                    .unwrap()
+                    .editor
+                    .read(cx)
+                    .value()
+                    .to_string()
+            })
+        };
+        workspace.update(cx, |workspace, _| {
+            workspace.profile_mut().unwrap().connection_type =
+                crate::session::ConnectionType::Production;
+        });
+        let initial_buffer = editor_text(cx);
+
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.ensure_production_manual(window, cx);
+            });
+        });
+        settle(cx);
+        let (auto_commit, open, _) = transaction_state(&workspace, cx);
+        assert!(!auto_commit && open, "Production opens Manual");
+        assert_eq!(
+            editor_text(cx),
+            initial_buffer,
+            "opening BEGIN must not touch the editor buffer"
+        );
+
+        run_in_front(&workspace, cx, "INSERT INTO t VALUES (10)");
+        run_in_front(&workspace, cx, "INSERT INTO t VALUES (20)");
+        let after_runs = editor_text(cx);
+        let count = workspace.read_with(cx, |workspace, _| {
+            workspace.profile().unwrap().transaction_entries.len()
+        });
+        assert!(count >= 2, "history tracks executed statements");
+
+        // Roll back to the first statement (index 0) and confirm editor is untouched.
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.rollback_to_transaction_entry(0, window, cx);
+            });
+        });
+        settle(cx);
+        assert_eq!(
+            editor_text(cx),
+            after_runs,
+            "rollback to savepoint must not touch the editor buffer"
+        );
+
+        // Commit and Roll back execute directly without writing into the editor buffer.
+        cx.dispatch_action(crate::actions::CommitTransaction);
+        settle(cx);
+        let (auto_commit, open, _) = transaction_state(&workspace, cx);
+        assert!(!auto_commit && open, "Production stays Manual after Commit");
+        assert_eq!(
+            editor_text(cx),
+            after_runs,
+            "Commit must not touch the editor buffer"
+        );
+
+        cx.dispatch_action(crate::actions::RollbackTransaction);
+        settle(cx);
+        let (auto_commit, open, _) = transaction_state(&workspace, cx);
+        assert!(
+            !auto_commit && open,
+            "Production stays Manual after Roll back"
+        );
+        assert_eq!(
+            editor_text(cx),
+            after_runs,
+            "Roll back must not touch the editor buffer"
+        );
+
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn a_refused_edit_is_not_recorded_in_the_open_transaction_and_a_reconnect_empties_it(
     cx: &mut TestAppContext,
 ) {

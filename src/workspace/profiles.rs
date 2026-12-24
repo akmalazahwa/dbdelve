@@ -2820,13 +2820,15 @@ impl Workspace {
                     };
                     // A plugin's driver is the user's own, so what it reached
                     // is news; what a built-in reached is the profile.
-                    if let Some(reported) = reported
+                    let clear_notice = if let Some(reported) = reported
                         && profile.session.notice.is_none()
                     {
                         let sentence = reported.sentence();
                         profile.session.notice = Some(sentence.clone());
-                        workspace.clear_notice_later(id.clone(), generation, sentence, cx);
-                    }
+                        Some(sentence)
+                    } else {
+                        None
+                    };
                     if profile.connection_type.is_production()
                         && profile.config.engine().begins_transaction().is_none()
                         && matches!(profile.state, ProfileState::Connected(_))
@@ -2836,6 +2838,9 @@ impl Workspace {
                             "{} does not support cross-statement transactions; Production manual-commit lock is unavailable.",
                             profile.config.engine().label()
                         ));
+                    }
+                    if let Some(sentence) = clear_notice {
+                        workspace.clear_notice_later(id.clone(), generation, sentence, cx);
                     }
                     if unpicked.is_some() {
                         workspace.remember_profiles(cx);

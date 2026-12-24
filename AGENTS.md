@@ -47,7 +47,7 @@ require it, stop and raise it instead.
    can read rather than a `BEGIN` on the wire they cannot; Format Query
    rewrites on command only, at the token level (`sqlformat`, or
    `mql::format` on MongoDB), never an AST round-trip, which drops every
-   comment the user wrote. Row mode is the one exception: on a
+   comment the user wrote. Row mode is the one exception for grid writes: on a
    relation tab whose view the user has put in Row mode, a row's `UPDATE` is
    sent when the user leaves the row, presses Save, or takes an action that
    saves it first, with no buffer and no dialog, and nothing else sends it (a
@@ -55,7 +55,12 @@ require it, stop and raise it instead.
    act; it still passes `sql::is_generated_write_on` and the connection-mode
    check as it is sent, is written to the query history, and the last one is
    shown in the status line. Classic, the default, and Draft send nothing
-   unread.
+   unread. A `Production` connection (`ConnectionType::Production`) is the
+   one exception for transaction control: its `BEGIN`, `SAVEPOINT`, `COMMIT`,
+   `ROLLBACK` and `ROLLBACK TO SAVEPOINT` run directly without writing into
+   the editor buffer; each still passes `sql::classify` / `sql::gate` and the
+   connection-mode check (savepoint creation runs on the session alongside the
+   statement that earned it).
 
    It never writes `DROP` or `TRUNCATE` into a buffer or onto the wire. It
    writes `DELETE` only as the explicit deletion of one named row, by primary
