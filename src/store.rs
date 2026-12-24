@@ -16,6 +16,7 @@ use secrets::{Secret, SystemKeychain};
 
 pub(crate) mod secrets;
 pub(crate) mod stable_import;
+pub(crate) mod window;
 
 const PROFILES_FILE: &str = "profiles.toml";
 /// The buffer file a build before per-tab buffers wrote. Read-only now, and
@@ -100,6 +101,13 @@ pub struct StoredProfile {
     /// profile off it. Absent until then, and for every other engine.
     #[serde(default)]
     pub login_database: Option<String>,
+    /// The AWS profile and region a MongoDB login signed with AWS credentials
+    /// resolves them with. Names, never the credentials. Absent is the AWS
+    /// SDK's own choice of each, and every other engine.
+    #[serde(default)]
+    pub aws_profile: Option<String>,
+    #[serde(default)]
+    pub aws_region: Option<String>,
     /// The schema unqualified names resolve in first, as picked in the
     /// titlebar. Absent leaves the server's `search_path` as it is, which is
     /// what every profile written before it could be picked connected with.
@@ -151,6 +159,16 @@ pub struct StoredProfile {
     /// connection types existed, and reads back as Development.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connection_type: Option<String>,
+    /// Whether an agent may reach this connection over MCP. Absent is a
+    /// profile written before agents could see any, and reads back as hidden:
+    /// every profile that exists before this field does is invisible to agents
+    /// after the upgrade. Left out when false, so a hidden profile is written
+    /// exactly as it always was. A build without the field ignores the key and
+    /// drops it on its next save, which hides the profile -- the safe
+    /// direction. Written only by `Workspace::set_agent_visible`, and read from
+    /// disk only at load.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_visible: bool,
     /// `sql::Destructive::slug()`, for the kinds whose confirmation this
     /// connection has silenced. Per connection and per kind: silencing DROP on
     /// a scratch database says nothing about whether you want to be asked on
@@ -250,7 +268,8 @@ pub struct StoredProfile {
     /// The SSH tunnel this profile dials through, or absent for a direct
     /// connection -- which is every profile written before tunnels existed. A
     /// table, so it has to come after every scalar above. Nothing secret is in
-    /// it: the key's passphrase is skipped here and kept in the Keychain.
+    /// it: the key's passphrase and the SSH password are skipped here and kept
+    /// in the Keychain.
     #[serde(default)]
     pub ssh: Option<SshTunnel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -261,6 +280,8 @@ pub struct StoredProfile {
     pub proxy: Option<crate::db::proxy::Proxy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kubernetes: Option<crate::db::K8sTunnel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_sql: Option<crate::db::CloudSqlTunnel>,
     /// The query buffers this profile had open, in strip order.
     #[serde(default)]
     pub open_queries: Vec<StoredQueryTab>,
@@ -301,6 +322,7 @@ pub enum StoredEngine {
     Ssm { ssm: GuardedEngine },
     Proxy { proxy: GuardedEngine },
     Kubernetes { kubernetes: GuardedEngine },
+    CloudSql { cloud_sql: GuardedEngine },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -319,7 +341,10 @@ impl std::ops::Deref for StoredEngine {
             | Self::Proxy { proxy: guarded }
             | Self::Kubernetes {
                 kubernetes: guarded,
-            } => guarded.engine.as_deref().unwrap_or("postgres"),
+            }
+            | Self::CloudSql { cloud_sql: guarded } => {
+                guarded.engine.as_deref().unwrap_or("postgres")
+            }
         }
     }
 }
@@ -339,11 +364,19 @@ impl From<&str> for StoredEngine {
 impl StoredEngine {
     /// `engine` behind the guard a profile with these transports is written
     /// with, or `None` for one that needs none.
-    fn guarded(engine: Option<&str>, ssm: bool, proxy: bool, kubernetes: bool) -> Option<Self> {
+    fn guarded(
+        engine: Option<&str>,
+        ssm: bool,
+        proxy: bool,
+        kubernetes: bool,
+        cloud_sql: bool,
+    ) -> Option<Self> {
         let guarded = GuardedEngine {
             engine: engine.map(str::to_owned),
         };
-        if kubernetes {
+        if cloud_sql {
+            Some(Self::CloudSql { cloud_sql: guarded })
+        } else if kubernetes {
             Some(Self::Kubernetes {
                 kubernetes: guarded,
             })
@@ -364,6 +397,7 @@ impl StoredProfile {
             self.ssm.is_some(),
             self.proxy.is_some(),
             self.kubernetes.is_some(),
+            self.cloud_sql.is_some(),
         )
         .or_else(|| self.engine.clone())
     }
@@ -390,12 +424,16 @@ impl<'de> Deserialize<'de> for StoredProfile {
             Some(StoredEngine::Kubernetes { .. }) if profile.kubernetes.is_none() => Err(
                 serde::de::Error::custom("Kubernetes engine requires a Kubernetes tunnel"),
             ),
+            Some(StoredEngine::CloudSql { .. }) if profile.cloud_sql.is_none() => Err(
+                serde::de::Error::custom("Cloud SQL engine requires a Cloud SQL tunnel"),
+            ),
             Some(
                 StoredEngine::Ssm { ssm: guarded }
                 | StoredEngine::Proxy { proxy: guarded }
                 | StoredEngine::Kubernetes {
                     kubernetes: guarded,
-                },
+                }
+                | StoredEngine::CloudSql { cloud_sql: guarded },
             ) => {
                 profile.engine = guarded.engine.clone().map(StoredEngine::Plain);
                 Ok(profile)
@@ -467,6 +505,27 @@ where
         Value::Read(value) => Some(value),
         Value::Unread(_) => None,
     })
+}
+
+/// [`readable_or_none`] for `[settings.csv_export]` as a whole, which says in
+/// the log that it was dropped. Called only for a key that is there, so none
+/// is always a value this build cannot read, and `workspace` then has nothing
+/// to say about it. Only a table reads: serde's derive would take an array's
+/// elements as the fields in order. The value is never logged.
+fn csv_export_or_none<'de, D>(deserializer: D) -> Result<Option<StoredCsvExport>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = readable_or_none::<_, toml::Table>(deserializer)?
+        .and_then(|table| toml::Value::Table(table).try_into().ok());
+    if value.is_none() {
+        // Once: the file is read again at every save and export.
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!("csv export options in profiles.toml could not be read; using defaults");
+        });
+    }
+    Ok(value)
 }
 
 /// One entry in a folder or the pins: a saved query by `query`, a folder by
@@ -827,6 +886,12 @@ pub struct StoredFonts {
 pub struct StoredSettings {
     #[serde(default)]
     pub theme: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "readable_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub match_system_colors: Option<bool>,
     /// Whether the theme follows the system between `light_theme` and
     /// `dark_theme`. `theme` is still written while it does, as the one on
     /// screen at the save, so an older build opens on that; the system
@@ -917,6 +982,17 @@ pub struct StoredSettings {
     /// while it is name. A scalar, above the tables.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files_order: Option<String>,
+    /// Master switch for AI Features (MCP server, titlebar mark, policy).
+    /// Off by default; a saved `agent_access = true` alone never turns it on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_features: Option<bool>,
+    /// Whether agents may reach this variant's windows over the socket.
+    /// Absent reads as off, including in a file written before the field
+    /// existed. Only a window's own access actions write it, through
+    /// `Workspace::agent_access_to_save`: every other save carries the file's
+    /// value forward, so one window's save never undoes another's choice.
+    #[serde(default)]
+    pub agent_access: Option<bool>,
     /// Keybinding overrides, keyed by the action id in
     /// `keybindings::REGISTRY`. Only the ones a user actually changed --
     /// everything else stays on whatever the running build defaults to.
@@ -926,6 +1002,91 @@ pub struct StoredSettings {
     /// below the scalars.
     #[serde(default)]
     pub theme_opacity: Option<HashMap<String, f32>>,
+    /// The CSV Options a file export is written with. Absent while every
+    /// option is its default, and then only the options that differ: an
+    /// older build ignores the table, and a default set writes nothing. One
+    /// this build cannot read costs the CSV Options, not the file.
+    #[serde(
+        default,
+        deserialize_with = "csv_export_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub csv_export: Option<StoredCsvExport>,
+    /// Per-tool and per-class AI Features policy overrides, keyed by
+    /// `PolicyRow::slug()` and valued by `PolicyLevel::slug()`. A table, so it
+    /// stays below the scalars.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_policy: Option<BTreeMap<String, String>>,
+}
+
+/// `[settings.csv_export]`: strings and bools only. A value of the wrong type
+/// reads as absent and sets `unread`, and one of the right type that is no
+/// option is dropped field by field in `workspace`, so either costs that
+/// option alone, and `workspace` says once that one was dropped.
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(from = "ReadCsvExport")]
+pub struct StoredCsvExport {
+    /// Exactly one character. TOML has no character type.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delimiter: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub header: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub null: Option<String>,
+    /// `as-needed` or `all`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
+    /// `lf` or `crlf`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_end: Option<String>,
+    /// Whether the table held a value of the wrong type. Never written.
+    #[serde(skip)]
+    pub unread: bool,
+}
+
+/// [`StoredCsvExport`] as the file holds it, each value read or not.
+#[derive(Deserialize)]
+struct ReadCsvExport {
+    #[serde(default)]
+    delimiter: Option<Readable<String>>,
+    #[serde(default)]
+    header: Option<Readable<bool>>,
+    #[serde(default)]
+    null: Option<Readable<String>>,
+    #[serde(default)]
+    quote: Option<Readable<String>>,
+    #[serde(default)]
+    line_end: Option<Readable<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Readable<T> {
+    Read(T),
+    Unread(IgnoredAny),
+}
+
+impl From<ReadCsvExport> for StoredCsvExport {
+    fn from(read: ReadCsvExport) -> Self {
+        fn take<T>(value: Option<Readable<T>>, unread: &mut bool) -> Option<T> {
+            match value? {
+                Readable::Read(value) => Some(value),
+                Readable::Unread(_) => {
+                    *unread = true;
+                    None
+                }
+            }
+        }
+        let mut unread = false;
+        Self {
+            delimiter: take(read.delimiter, &mut unread),
+            header: take(read.header, &mut unread),
+            null: take(read.null, &mut unread),
+            quote: take(read.quote, &mut unread),
+            line_end: take(read.line_end, &mut unread),
+            unread,
+        }
+    }
 }
 
 impl StoredSettings {
@@ -1063,6 +1224,7 @@ impl Serialize for UnavailableProfile {
                 self.table.contains_key("ssm"),
                 self.table.contains_key("proxy"),
                 self.table.contains_key("kubernetes"),
+                self.table.contains_key("cloud_sql"),
             )
         {
             let mut table = self.table.clone();
@@ -1144,6 +1306,13 @@ pub fn load_profiles(plugins: &[&'static Plugin]) -> Result<ProfileList, LoadFai
 
 /// The profile file without `load_profiles`' moving it aside on a failure,
 /// for a read that only peeks, ahead of the one that reports.
+/// When `profiles.toml` last changed and its length, or `None` when it cannot
+/// be read: [`peek_profiles`] can answer differently only once this does.
+pub fn profiles_stamp() -> Option<(std::time::SystemTime, u64)> {
+    let meta = fs::metadata(dbdelve_directory().ok()?.join(PROFILES_FILE)).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
 pub fn peek_profiles(plugins: &[&'static Plugin]) -> Option<ProfileList> {
     read_profiles(&dbdelve_directory().ok()?.join(PROFILES_FILE), plugins).ok()
 }
@@ -1515,6 +1684,29 @@ fn interleaved<'a>(
         .collect()
 }
 
+/// Hold every other DBDelve process off `profiles.toml` until the answer is
+/// dropped, for a window's read, merge and write of it. Every window writes the
+/// file whole, so without it a save landing between another window's read and
+/// its write is written over: a kill switch turned back on, a hidden profile
+/// shown again. The file itself is replaced by a rename on each save, so the
+/// lock is on a file beside it that is never replaced.
+pub fn lock_profiles() -> Result<fs::File, String> {
+    let path = dbdelve_directory()?.join("profiles.lock");
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
+    }
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|error| format!("Could not open {}: {error}", path.display()))?;
+    file.lock()
+        .map_err(|error| format!("Could not lock {}: {error}", path.display()))?;
+    Ok(file)
+}
+
 pub fn save_profiles(list: &ProfileList) -> Result<(), String> {
     let path = dbdelve_directory()?.join(PROFILES_FILE);
     let encoded = encode_profiles(list)?;
@@ -1679,6 +1871,68 @@ pub fn set_ssh_passphrase(profile_id: &str, passphrase: &str) -> Pending<()> {
     set_secret(Secret::SshPassphrase, profile_id, passphrase)
 }
 
+/// An SSH password as its Keychain item holds it: with the SSH host, port
+/// and user it was typed for. No `Debug`, so it reaches no log line.
+#[derive(Serialize, Deserialize)]
+struct SshPasswordItem {
+    host: String,
+    port: Option<u16>,
+    user: String,
+    password: String,
+}
+
+/// The password `ssh`'s login was saved with, read as [`password`] is. None
+/// when the saved one was typed for another SSH host, port or user, so a
+/// delete that was skipped or failed, or a hand-edited `profiles.toml`, never
+/// hands it to a login it was not for; and none for an item this build did
+/// not write.
+pub fn ssh_password(profile_id: &str, ssh: &SshTunnel) -> Result<Option<String>, String> {
+    Ok(secret(Secret::SshPassword, profile_id)?.and_then(|item| bound_password(&item, ssh)))
+}
+
+fn bound_password(item: &str, ssh: &SshTunnel) -> Option<String> {
+    let item: SshPasswordItem = serde_json::from_str(item).ok()?;
+    let saved_for = SshTunnel {
+        host: item.host,
+        port: item.port,
+        user: item.user,
+        ..SshTunnel::default()
+    };
+    saved_for.same_login(ssh).then_some(item.password)
+}
+
+/// `ssh`'s password, kept with its login. Queued as [`set_password`] is.
+pub fn set_ssh_password(profile_id: &str, ssh: &SshTunnel) -> Pending<()> {
+    set_secret(Secret::SshPassword, profile_id, &ssh_password_item(ssh))
+}
+
+fn ssh_password_item(ssh: &SshTunnel) -> String {
+    serde_json::to_string(&SshPasswordItem {
+        host: ssh.host.clone(),
+        port: ssh.port,
+        user: ssh.user.clone(),
+        password: ssh.password.clone(),
+    })
+    .expect("strings and a port serialize")
+}
+
+/// The saved password, removed from an edit by asking. Queued as
+/// [`set_password`] is.
+pub fn delete_password(profile_id: &str) -> Pending<()> {
+    delete_secret(Secret::Password, profile_id)
+}
+
+/// The same, for the key passphrase.
+pub fn delete_ssh_passphrase(profile_id: &str) -> Pending<()> {
+    delete_secret(Secret::SshPassphrase, profile_id)
+}
+
+/// A profile that no longer has an SSH tunnel keeps no SSH password, for the
+/// reason [`delete_proxy_password`] gives. Queued as [`set_password`] is.
+pub fn delete_ssh_password(profile_id: &str) -> Pending<()> {
+    delete_secret(Secret::SshPassword, profile_id)
+}
+
 /// The password a profile's proxy is logged in to with, read as [`password`]
 /// is.
 pub fn proxy_password(profile_id: &str) -> Result<Option<String>, String> {
@@ -1693,21 +1947,20 @@ pub fn set_proxy_password(profile_id: &str, password: &str) -> Pending<()> {
 /// macOS vault one left behind holds the vault at a version older builds
 /// cannot read. Queued as [`set_password`] is.
 pub fn delete_proxy_password(profile_id: &str) -> Pending<()> {
+    delete_secret(Secret::ProxyPassword, profile_id)
+}
+
+fn delete_secret(kind: Secret, profile_id: &str) -> Pending<()> {
     let profile_id = profile_id.to_string();
     queued(move || {
         let variant = variant_name()?;
-        let failed = |error: String| format!("Could not delete the proxy password: {error}");
+        let failed = |error: String| format!("Could not delete the {}: {error}", kind.what());
         if secrets::ONE_ITEM {
             return secrets::VAULTS
-                .delete(
-                    &SystemKeychain,
-                    &variant,
-                    Secret::ProxyPassword,
-                    &profile_id,
-                )
+                .delete(&SystemKeychain, &variant, kind, &profile_id)
                 .map_err(failed);
         }
-        match keychain_entry(Secret::ProxyPassword, &variant, &profile_id)?.delete_credential() {
+        match keychain_entry(kind, &variant, &profile_id)?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(error) => Err(failed(error.to_string())),
         }
@@ -1764,6 +2017,11 @@ fn passphrase_service(variant: &str) -> String {
 /// Apart from the others for the reason [`passphrase_service`] is.
 fn proxy_password_service(variant: &str) -> String {
     format!("{variant}/proxy-password")
+}
+
+/// Apart from the others for the reason [`passphrase_service`] is.
+fn ssh_password_service(variant: &str) -> String {
+    format!("{variant}/ssh-password")
 }
 
 fn secret(kind: Secret, profile_id: &str) -> Result<Option<String>, String> {
@@ -1890,7 +2148,7 @@ pub fn rename_saved_query(profile_id: &str, previous: &str, name: &str) -> Resul
     }
     let from = query_path(profile_id, previous)?;
     let to = query_path(profile_id, name)?;
-    rename_query(&from, &to).map_err(|error| match error.kind() {
+    rename_no_replace(&from, &to).map_err(|error| match error.kind() {
         io::ErrorKind::NotFound => format!("{previous} no longer exists."),
         _ => format!(
             "Could not rename {} to {}: {error}",
@@ -2665,7 +2923,7 @@ fn grid_path(profile_id: &str, key: &str) -> Result<PathBuf, String> {
 /// `Ok(None)` for a file that is not there, which every caller has a sensible
 /// answer for. A file that exists and could not be read does not get the same
 /// answer -- that is the one that sends a person looking for lost work.
-fn read_file(path: &Path) -> Result<Option<String>, String> {
+pub(crate) fn read_file(path: &Path) -> Result<Option<String>, String> {
     match fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -2724,7 +2982,7 @@ fn write_file_with(
 
 /// The filesystem, not a preceding existence check, decides whether the
 /// destination is free or is the source entry under different casing.
-fn rename_query(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         use std::ffi::CString;
@@ -2903,6 +3161,163 @@ fn secure(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Where what an agent's approved statements did is recorded, beside
+/// `profiles.toml`.
+#[cfg(unix)]
+pub(crate) const AGENT_AUDIT_FILE: &str = "agent-audit.jsonl";
+
+// ponytail: the audit is rewritten to its newest `AUDIT_KEEP` lines once it
+// passes `AUDIT_SLACK`, so a rewrite comes once per two thousand appends, and
+// the line count is read from the file once and then kept, so an append never
+// reads it. The upgrade is a size bound or rotation, if a user's audit ever
+// needs to reach further back. Two windows can append to one file (a write
+// outlives the bridge that started it), so every append and rewrite holds
+// [`AGENT_AUDIT_LOCK`], and a kept count is trusted only while the file is the
+// one it was counted on.
+#[cfg(unix)]
+pub(crate) const AUDIT_KEEP: usize = 2_000;
+/// Locked for the whole of an append and the rewrite it may make, beside the
+/// audit and not the audit itself: a rewrite replaces the audit's file, and a
+/// lock on the old one would no longer keep anyone out.
+#[cfg(unix)]
+const AGENT_AUDIT_LOCK: &str = ".agent-audit.lock";
+#[cfg(unix)]
+pub(crate) const AUDIT_SLACK: usize = 4_000;
+
+/// The record of agent calls: append-only, one JSON object per line, never a
+/// row value.
+///
+/// Unix only, as the bridge that feeds it is: on Windows nothing reads it, and
+/// CI's Windows clippy denies dead code.
+#[cfg(unix)]
+#[derive(Default)]
+pub(crate) struct AuditLog {
+    /// How many lines the file holds, read from it by the first append and
+    /// kept from then on, with the length and inode the file had when it was
+    /// last written here: a file another window has written since is counted
+    /// again. `None` until then, and again after a write that failed, which
+    /// may have left the end of the file cut.
+    lines: Option<(usize, u64, u64)>,
+}
+
+#[cfg(unix)]
+impl AuditLog {
+    /// Append `line`, which must hold no newline, as one line of the file.
+    ///
+    /// Created `0600` and kept there. The line and its newline go out in a
+    /// single `write_all`: two writes could leave a line without its end. A
+    /// file whose last line a crash left without one is ended first, so the
+    /// two never run together, and the cut line stays where it is: lines are
+    /// never parsed or rewritten here, only counted.
+    ///
+    /// Once the file passes [`AUDIT_SLACK`] lines it is rewritten to its
+    /// newest [`AUDIT_KEEP`]. They are kept verbatim and never merged the way
+    /// the history's are: a call's `started` line must stay a line of its own
+    /// beside its `outcome`, since the pair is the proof that a statement was
+    /// sent before it was answered.
+    ///
+    /// ponytail: the cut is by count, so a call still running when the file is
+    /// rewritten (an approved write may run ten minutes) can lose its `started`
+    /// line and keep its `outcome`, which still names the call, its statement
+    /// and its decision. The upgrade is moving the cut back to the first line
+    /// no earlier unmatched `started` line precedes.
+    pub(crate) fn append(&mut self, line: &str) -> Result<(), String> {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+        let directory = dbdelve_directory()?;
+        fs::create_dir_all(&directory)
+            .map_err(|error| format!("Could not create {}: {error}", directory.display()))?;
+        // Held to the end of this call, the rewrite included.
+        let _locked = lock_audit(&directory.join(AGENT_AUDIT_LOCK))?;
+        let path = directory.join(AGENT_AUDIT_FILE);
+        let stamp = |path: &Path| fs::metadata(path).ok().map(|meta| (meta.len(), meta.ino()));
+        let known = self
+            .lines
+            .filter(|&(_, len, ino)| stamp(&path) == Some((len, ino)));
+        let (mut lines, cut) = match known {
+            Some((lines, _, _)) => (lines, false),
+            None => match fs::read(&path) {
+                Ok(bytes) => {
+                    let cut = bytes.last().is_some_and(|last| *last != b'\n');
+                    let ended = bytes.iter().filter(|byte| **byte == b'\n').count();
+                    (ended + usize::from(cut), cut)
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (0, false),
+                Err(error) => {
+                    return Err(format!("Could not read {}: {error}", path.display()));
+                }
+            },
+        };
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|error| format!("Could not open {}: {error}", path.display()))?;
+        // A file that existed before with looser bits keeps none of them.
+        secure(&path)?;
+        let mut text = String::with_capacity(line.len() + 2);
+        if cut {
+            text.push('\n');
+        }
+        text.push_str(line);
+        text.push('\n');
+        if let Err(error) = file.write_all(text.as_bytes()) {
+            self.lines = None;
+            return Err(format!("Could not write {}: {error}", path.display()));
+        }
+        lines += 1;
+        if lines > AUDIT_SLACK
+            && let Some(kept) = keep_newest_audit_lines(&path)
+        {
+            lines = kept;
+        }
+        self.lines = stamp(&path).map(|(len, ino)| (lines, len, ino));
+        Ok(())
+    }
+}
+
+/// Open `path` and hold an exclusive `flock` on it until the file is dropped.
+#[cfg(unix)]
+fn lock_audit(path: &Path) -> Result<fs::File, String> {
+    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|error| format!("Could not open {}: {error}", path.display()))?;
+    loop {
+        // SAFETY: `file` is an open descriptor for the length of the call.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(file);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(format!("Could not lock {}: {error}", path.display()));
+        }
+    }
+}
+
+/// Rewrite the audit to its newest [`AUDIT_KEEP`] lines, through
+/// [`write_file`] so a rewrite that fails halfway leaves the file as it was.
+/// Answers how many lines it holds now, or `None` when the rewrite did not
+/// happen: the file is still correct to read, it just keeps its length, and
+/// the next append tries again.
+///
+/// The text is read lossily: only a line cut by a crash can end in half a
+/// character, and it is not a line anything reads.
+#[cfg(unix)]
+fn keep_newest_audit_lines(path: &Path) -> Option<usize> {
+    let bytes = fs::read(path).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let kept = &lines[lines.len().saturating_sub(AUDIT_KEEP)..];
+    write_file(path, &kept.concat()).ok()?;
+    Some(kept.len())
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -2913,6 +3328,21 @@ pub(crate) mod tests {
     fn resaved(text: &str) -> String {
         encode_profiles(&decode_profiles(text, &[]).expect("the fixture loads"))
             .expect("the fixture encodes")
+    }
+
+    #[test]
+    fn a_profiles_lock_keeps_every_other_holder_out_until_it_is_dropped() {
+        with_home(|| {
+            let held = lock_profiles().expect("the lock is taken");
+            let path = dbdelve_directory().unwrap().join("profiles.lock");
+            let other = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            assert!(
+                matches!(other.try_lock(), Err(fs::TryLockError::WouldBlock)),
+                "another window waits"
+            );
+            drop(held);
+            other.try_lock().expect("the lock is free once dropped");
+        });
     }
 
     #[test]
@@ -3044,9 +3474,9 @@ pub(crate) mod tests {
     #[test]
     fn a_save_keeps_what_a_newer_build_saved_and_this_one_does_not_read() {
         let saved = format!(
-            "[settings]\ntheme = 'Old'\nai_features = true\n\n\
-             [settings.agent_policy]\nexecute_sql_writes = 'ask'\n\n{}",
-            supported_stub(None, "agent_visible = true\n")
+            "[settings]\ntheme = 'Old'\nnewer_switch = true\n\n\
+             [settings.newer_table]\nrow = 'ask'\n\n{}",
+            supported_stub(None, "newer_flag = true\n")
         );
         // This window's own list: a theme changed here, and nothing of the
         // keys it has no field for.
@@ -3063,13 +3493,10 @@ pub(crate) mod tests {
             Some("New"),
             "this build's own value"
         );
-        assert_eq!(settings["ai_features"].as_bool(), Some(true));
-        assert_eq!(
-            settings["agent_policy"]["execute_sql_writes"].as_str(),
-            Some("ask")
-        );
+        assert_eq!(settings["newer_switch"].as_bool(), Some(true));
+        assert_eq!(settings["newer_table"]["row"].as_str(), Some("ask"));
         let profile = &written["profiles"][0];
-        assert_eq!(profile["agent_visible"].as_bool(), Some(true));
+        assert_eq!(profile["newer_flag"].as_bool(), Some(true));
         assert_eq!(profile["name"].as_str(), Some("A"));
         // Reads back as it did, and saving again changes nothing more.
         let again = toml::to_string_pretty(&written).unwrap();
@@ -3088,7 +3515,7 @@ pub(crate) mod tests {
         // A repeated id cannot say which entry a key belongs to.
         let twice = format!(
             "{}{}",
-            supported_stub(None, "agent_visible = true\n"),
+            supported_stub(None, "newer_flag = true\n"),
             supported_stub(None, "")
         );
         assert!(unknown_keys(&twice).profiles.is_empty());
@@ -3114,6 +3541,21 @@ pub(crate) mod tests {
                 1,
                 "{text}"
             );
+        }
+    }
+
+    #[test]
+    fn an_unreadable_system_colors_choice_costs_only_that_field() {
+        for value in ["'yes'", "1", "[true]"] {
+            let text = format!(
+                "{}\n[settings]\ntheme = 'Dracula'\nmatch_system_colors = {value}\n",
+                supported_stub(Some("postgres"), "")
+            );
+            let list = decode_profiles(&text, &[]).expect(value);
+            let settings = list.settings.expect(value);
+            assert_eq!(settings.theme.as_deref(), Some("Dracula"));
+            assert_eq!(settings.match_system_colors, None);
+            assert_eq!(list.profiles.len(), 1);
         }
     }
 
@@ -3796,6 +4238,167 @@ user = ""
         assert_eq!(expanded_against("~/app.db", None), Path::new("~/app.db"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn agent_audit_is_created_private_and_one_line_per_append() {
+        use std::os::unix::fs::PermissionsExt;
+
+        with_home(|| {
+            let path = dbdelve_directory()
+                .expect("the test home has a data directory")
+                .join(AGENT_AUDIT_FILE);
+            let mode = |path: &Path| {
+                fs::metadata(path)
+                    .expect("the file exists")
+                    .permissions()
+                    .mode()
+                    & 0o777
+            };
+
+            let mut log = AuditLog::default();
+            log.append(r#"{"a":1}"#).expect("the first line is written");
+            log.append(r#"{"b":"x\ny"}"#)
+                .expect("the second line is written");
+            let text = fs::read_to_string(&path).expect("the file is readable");
+            assert_eq!(text.lines().count(), 2, "{text:?}");
+            for line in text.lines() {
+                serde_json::from_str::<serde_json::Value>(line).expect("a line is JSON");
+            }
+            assert_eq!(mode(&path), 0o600);
+
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644))
+                .expect("the mode is settable");
+            log.append(r#"{"c":3}"#).expect("the third line is written");
+            assert_eq!(mode(&path), 0o600);
+            assert_eq!(
+                fs::read_to_string(&path)
+                    .expect("the file is readable")
+                    .lines()
+                    .count(),
+                3
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_audit_counts_again_a_file_another_window_wrote() {
+        with_home(|| {
+            let (mut mine, mut other) = (AuditLog::default(), AuditLog::default());
+            mine.append(r#"{"a":1}"#).expect("a line is written");
+            for n in 0..3 {
+                other
+                    .append(&format!(r#"{{"b":{n}}}"#))
+                    .expect("a line is written");
+            }
+            mine.append(r#"{"a":2}"#).expect("a line is written");
+            assert_eq!(mine.lines.map(|(lines, _, _)| lines), Some(5));
+            assert_eq!(audit_text().lines().count(), 5);
+        });
+    }
+
+    #[cfg(unix)]
+    fn audit_path() -> PathBuf {
+        dbdelve_directory()
+            .expect("the test home has a data directory")
+            .join(AGENT_AUDIT_FILE)
+    }
+
+    #[cfg(unix)]
+    fn audit_text() -> String {
+        fs::read_to_string(audit_path()).expect("the audit is readable")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_audit_keeps_its_newest_lines_once_past_its_slack() {
+        use std::os::unix::fs::PermissionsExt;
+
+        with_home(|| {
+            let mut log = AuditLog::default();
+            for n in 0..=AUDIT_SLACK {
+                log.append(&format!(r#"{{"n":{n}}}"#))
+                    .expect("a line is written");
+            }
+            let kept: Vec<String> = (AUDIT_SLACK + 1 - AUDIT_KEEP..=AUDIT_SLACK)
+                .map(|n| format!(r#"{{"n":{n}}}"#))
+                .collect();
+            let text = audit_text();
+            let lines: Vec<_> = text.lines().collect();
+            assert_eq!(lines.len(), AUDIT_KEEP);
+            // Not `assert_eq!`: its failure would print two thousand lines.
+            assert!(lines == kept, "the newest lines, in order and verbatim");
+            assert_eq!(
+                fs::metadata(audit_path())
+                    .expect("the file exists")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+            let beside = fs::read_dir(audit_path().parent().expect("the file has a directory"))
+                .expect("the directory is readable")
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with("agent-audit"))
+                .collect::<Vec<_>>();
+            assert_eq!(beside, [AGENT_AUDIT_FILE]);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_audit_counts_an_existing_file_once() {
+        with_home(|| {
+            let full: String = (0..AUDIT_SLACK)
+                .map(|n| format!("{{\"n\":{n}}}\n"))
+                .collect();
+            fs::create_dir_all(audit_path().parent().expect("the file has a directory"))
+                .expect("the directory is creatable");
+            fs::write(audit_path(), full).expect("the file is writable");
+
+            let mut log = AuditLog::default();
+            log.append(r#"{"last":1}"#).expect("a line is written");
+            let text = audit_text();
+            assert_eq!(text.lines().count(), AUDIT_KEEP, "compacted on that append");
+            assert_eq!(text.lines().last(), Some(r#"{"last":1}"#));
+
+            log.append(r#"{"last":2}"#).expect("a line is written");
+            assert_eq!(
+                audit_text().lines().count(),
+                AUDIT_KEEP + 1,
+                "the count was kept and the file not read again"
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_audit_ends_a_cut_line_before_the_next() {
+        with_home(|| {
+            fs::create_dir_all(audit_path().parent().expect("the file has a directory"))
+                .expect("the directory is creatable");
+            fs::write(audit_path(), "{\"v\":1,\"id\":").expect("the file is writable");
+
+            AuditLog::default()
+                .append(r#"{"v":1,"id":2}"#)
+                .expect("a line is written");
+            assert_eq!(audit_text(), "{\"v\":1,\"id\":\n{\"v\":1,\"id\":2}\n");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_audit_starts_a_missing_file() {
+        with_home(|| {
+            assert!(!audit_path().exists());
+            AuditLog::default()
+                .append(r#"{"v":1}"#)
+                .expect("a line is written");
+            assert_eq!(audit_text(), "{\"v\":1}\n");
+        });
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     fn a_tilde_and_backslash_is_the_home_directory_on_windows() {
@@ -3816,7 +4419,15 @@ user = ""
 
         let mut counter = LOCK.lock().unwrap_or_else(|error| error.into_inner());
         *counter += 1;
-        let home = std::env::temp_dir().join(format!(
+        // On Unix the home is short on purpose: the agent socket lives under
+        // it, and under macOS's `temp_dir()` that path is about 117 bytes
+        // against the 104 `sun_path` holds. Tests of the socket then bind the
+        // path the app derives, not a stand-in for it.
+        #[cfg(unix)]
+        let root = PathBuf::from("/tmp");
+        #[cfg(not(unix))]
+        let root = std::env::temp_dir();
+        let home = root.join(format!(
             "dbdelve-store-test-{}-{}",
             std::process::id(),
             *counter
@@ -3975,6 +4586,8 @@ user = "shayan"
                 srv: None,
                 options: None,
                 login_database: None,
+                aws_profile: None,
+                aws_region: None,
                 schema: None,
                 service: None,
                 editor_font_size: None,
@@ -3985,11 +4598,13 @@ user = "shayan"
                 color: None,
                 mode: Some("full".into()),
                 connection_type: None,
+                agent_visible: false,
                 confirmed: vec!["drop".into(), "truncate".into()],
                 open_query: None,
                 ssm: None,
                 proxy: None,
                 kubernetes: None,
+                cloud_sql: None,
                 open_rows: Vec::new(),
                 recent_files: Vec::new(),
                 recent_added: Vec::new(),
@@ -4052,6 +4667,8 @@ user = "shayan"
             srv: None,
             options: None,
             login_database: None,
+            aws_profile: None,
+            aws_region: None,
             schema: None,
             service: None,
             editor_font_size: Some(16.0),
@@ -4062,11 +4679,13 @@ user = "shayan"
             color: None,
             mode: None,
             connection_type: None,
+            agent_visible: false,
             confirmed: Vec::new(),
             open_query: Some("daily".into()),
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -4151,6 +4770,99 @@ user = "shayan"
     }
 
     #[test]
+    fn settings_without_csv_options_read_as_none() {
+        let settings = toml::from_str::<ProfileFile>("[settings]\ntheme = \"Dark\"\n")
+            .expect("settings must decode")
+            .settings
+            .expect("settings were written");
+        assert_eq!(settings.csv_export, None);
+    }
+
+    #[test]
+    fn csv_options_read_back_field_by_field() {
+        let settings = toml::from_str::<ProfileFile>(
+            "[settings]\n[settings.csv_export]\ndelimiter = \";\"\nline_end = \"crlf\"\n",
+        )
+        .expect("settings must decode")
+        .settings
+        .expect("settings were written");
+        assert_eq!(
+            settings.csv_export,
+            Some(StoredCsvExport {
+                delimiter: Some(";".into()),
+                line_end: Some("crlf".into()),
+                ..StoredCsvExport::default()
+            })
+        );
+    }
+
+    #[test]
+    fn csv_options_of_the_wrong_type_cost_only_themselves() {
+        let read = |table: &str| {
+            decode_profiles(&format!("[settings]\ntheme = \"Dark\"\n{table}"), &[])
+                .expect("a bad csv_export must not fail the file")
+                .settings
+                .expect("settings were written")
+        };
+        let settings = read(
+            "[settings.csv_export]\ndelimiter = 1\nheader = \"yes\"\nnull = [1]\n\
+             quote = \"all\"\nline_end = false\n",
+        );
+        assert_eq!(settings.theme.as_deref(), Some("Dark"));
+        assert_eq!(
+            settings.csv_export,
+            Some(StoredCsvExport {
+                quote: Some("all".into()),
+                unread: true,
+                ..StoredCsvExport::default()
+            })
+        );
+        let settings = read("[settings.csv_export]\nheader = false\nquote = 3\n");
+        assert_eq!(
+            settings.csv_export,
+            Some(StoredCsvExport {
+                header: Some(false),
+                unread: true,
+                ..StoredCsvExport::default()
+            })
+        );
+        // Not a table at all, and an array is not read by position.
+        for value in ["5", "[\";\", false]"] {
+            let settings = read(&format!("csv_export = {value}\n"));
+            assert_eq!(settings.theme.as_deref(), Some("Dark"), "{value}");
+            assert_eq!(settings.csv_export, None, "{value}");
+        }
+    }
+
+    #[test]
+    fn a_settings_table_this_build_does_not_know_still_decodes() {
+        // What v0.8.2 meets in a file a later build wrote: `[settings]` has no
+        // `deny_unknown_fields`, so `csv_export` is skipped like this one.
+        let list = decode_profiles(
+            "[settings]\ntheme = \"Dark\"\n[settings.future]\nanything = 1\n",
+            &[],
+        )
+        .expect("an unknown settings table must not fail the file");
+        let settings = list.settings.expect("settings were written");
+        assert_eq!(settings.theme.as_deref(), Some("Dark"));
+        assert_eq!(settings.csv_export, None);
+    }
+
+    #[test]
+    fn default_settings_write_no_csv_options_table() {
+        let text = encode_profiles(&ProfileList {
+            profiles: Vec::new(),
+            active: None,
+            fonts: None,
+            settings: Some(StoredSettings::default()),
+            projects: Vec::new(),
+            unavailable: Vec::new(),
+        })
+        .expect("settings must encode");
+        assert!(!text.contains("csv_export"), "{text}");
+    }
+
+    #[test]
     fn a_profile_written_before_a_field_existed_still_loads() {
         // Every field added after the first release is `serde(default)`, and this
         // is the file already on disk for anyone who has run dbdelve before. A
@@ -4217,6 +4929,8 @@ open_objects = []
             srv: None,
             options: None,
             login_database: None,
+            aws_profile: None,
+            aws_region: None,
             schema: None,
             service: None,
             editor_font_size: None,
@@ -4227,11 +4941,13 @@ open_objects = []
             color: None,
             mode: None,
             connection_type: None,
+            agent_visible: false,
             confirmed: Vec::new(),
             open_query: None,
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -5132,6 +5848,120 @@ folder = "Hot"
     }
 
     #[test]
+    fn a_profile_written_before_the_flag_loads_hidden_and_saves_without_it() {
+        let file = |extra: &str| {
+            format!(
+                "[[profiles]]\nid = \"a\"\nname = \"A\"\nhost = \"\"\ndatabase = \"\"\nuser = \"\"\n{extra}"
+            )
+        };
+        for text in [file(""), file("agent_visible = false\n")] {
+            let profiles = decode_profiles(&text, &[]).unwrap().profiles;
+            assert!(!profiles[0].agent_visible, "{text}");
+            let written = written_alone(profiles[0].clone());
+            assert!(!written.contains("agent_visible"), "{written}");
+        }
+        assert!(decode_profiles("", &[]).unwrap().profiles.is_empty());
+    }
+
+    #[test]
+    fn a_visible_profile_round_trips_ahead_of_its_tables() {
+        let profile = StoredProfile {
+            agent_visible: true,
+            ssh: Some(SshTunnel {
+                host: "dbdelve-bastion".into(),
+                port: None,
+                user: "tunnel".into(),
+                identity_file: None,
+                run_as: None,
+                passphrase: String::new(),
+                password: String::new(),
+            }),
+            open_objects: vec![StoredObject {
+                schema: "public".into(),
+                name: "accounts".into(),
+                routine: false,
+                structure: false,
+                kind: RelationKind::default(),
+                filter: String::new(),
+                filter_engine: None,
+                origin: None,
+                filters: Vec::new(),
+                active: true,
+                bars: Vec::new(),
+                diagram: false,
+                diagram_view: None,
+                database: None,
+            }],
+            ..a_stored_profile()
+        };
+        let text = written_alone(profile.clone());
+        let flag = text.find("agent_visible = true").expect(&text);
+        let first_table = text.find("\n[profiles.").expect(&text);
+        assert!(flag < first_table, "{text}");
+        assert_eq!(decode_profiles(&text, &[]).unwrap().profiles, vec![profile]);
+    }
+
+    #[test]
+    fn cloud_sql_profiles_are_unreadable_by_readers_without_cloud_sql() {
+        #[derive(Debug, Deserialize)]
+        #[serde(untagged, deny_unknown_fields)]
+        #[allow(dead_code)]
+        enum KubernetesAwareEngine {
+            Plain(String),
+            Ssm { ssm: KubernetesAwareGuard },
+            Proxy { proxy: KubernetesAwareGuard },
+            Kubernetes { kubernetes: KubernetesAwareGuard },
+        }
+        #[derive(Debug, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct KubernetesAwareGuard {
+            engine: Option<String>,
+        }
+        #[derive(Debug, Deserialize)]
+        #[allow(dead_code)]
+        struct KubernetesAwareProfile {
+            #[serde(default)]
+            engine: Option<KubernetesAwareEngine>,
+        }
+
+        let cloud_sql = crate::db::CloudSqlTunnel {
+            ip: "private".into(),
+            credentials_file: Some("/keys/sa.json".into()),
+            ..crate::db::cloudsql::test_tunnel()
+        };
+        for engine in [None, Some("postgres"), Some("mysql"), Some("sqlserver")] {
+            let mut profile = a_stored_profile();
+            profile.engine = engine.map(Into::into);
+            profile.cloud_sql = Some(cloud_sql.clone());
+            let text = toml::to_string(&profile).unwrap();
+            assert!(
+                toml::from_str::<KubernetesAwareProfile>(&text).is_err(),
+                "{text}"
+            );
+            assert_eq!(toml::from_str::<StoredProfile>(&text).unwrap(), profile);
+        }
+
+        let missing_table = stub("csql", "postgres").replace(
+            "engine = 'postgres'",
+            "engine = { cloud_sql = { engine = 'postgres' } }",
+        );
+        assert!(decode_profiles(&missing_table, &[]).is_err());
+    }
+
+    #[test]
+    fn a_cloud_sql_ip_type_from_a_newer_build_still_loads_the_file() {
+        let text = stub("csql", "postgres").replace(
+            "engine = 'postgres'",
+            "engine = { cloud_sql = { engine = 'postgres' } }\n\n[profiles.cloud_sql]\ninstance = 'p:r:i'\nip = 'auto'",
+        );
+        let decoded = decode_profiles(&text, &[]).unwrap();
+        let profile = &decoded.profiles[0];
+        assert_eq!(profile.cloud_sql.as_ref().unwrap().ip, "auto");
+        assert!(profile.cloud_sql.as_ref().unwrap().validate().is_err());
+    }
+
+    #[test]
     fn kubernetes_profiles_are_unreadable_by_readers_without_kubernetes() {
         #[derive(Debug, Deserialize)]
         #[serde(untagged, deny_unknown_fields)]
@@ -5194,6 +6024,7 @@ folder = "Hot"
                 identity_file: Some("/home/dbdelve/.ssh/id_ed25519".into()),
                 run_as: Some("postgres".into()),
                 passphrase: String::new(),
+                password: String::new(),
             }),
             ..a_stored_profile()
         };
@@ -5226,6 +6057,7 @@ folder = "Hot"
                 identity_file: None,
                 run_as: None,
                 passphrase: String::new(),
+                password: String::new(),
             }),
             ..a_stored_profile()
         };
@@ -5246,11 +6078,56 @@ folder = "Hot"
     }
 
     #[test]
-    fn a_key_passphrase_is_never_written() {
+    fn a_saved_ssh_password_is_handed_only_to_the_login_it_was_typed_for() {
+        let saved_for = SshTunnel {
+            host: "bastion-a".into(),
+            port: Some(2222),
+            user: "dev@corp".into(),
+            password: "hunter2\nwith a newline".into(),
+            ..SshTunnel::default()
+        };
+        let item = ssh_password_item(&saved_for);
+        assert_eq!(
+            bound_password(&item, &saved_for).as_deref(),
+            Some("hunter2\nwith a newline")
+        );
+        // The password the form carries does not decide it, only the login.
+        let reopened = SshTunnel {
+            password: String::new(),
+            identity_file: Some("~/.ssh/k".into()),
+            ..saved_for.clone()
+        };
+        assert!(bound_password(&item, &reopened).is_some());
+        for moved in [
+            SshTunnel {
+                host: "bastion-b".into(),
+                ..saved_for.clone()
+            },
+            SshTunnel {
+                port: None,
+                ..saved_for.clone()
+            },
+            SshTunnel {
+                user: "root".into(),
+                ..saved_for.clone()
+            },
+        ] {
+            assert_eq!(bound_password(&item, &moved), None, "{moved:?}");
+        }
+        assert_eq!(
+            bound_password("hunter2", &saved_for),
+            None,
+            "not an item of ours"
+        );
+    }
+
+    #[test]
+    fn a_key_passphrase_and_an_ssh_password_are_never_written() {
         let tunnel = SshTunnel {
             host: "dbdelve-bastion".into(),
             identity_file: Some("/home/dbdelve/.ssh/id_ed25519".into()),
             passphrase: "correct horse".into(),
+            password: "hunter2".into(),
             ..SshTunnel::default()
         };
         let file = ProfileFile {
@@ -5268,12 +6145,15 @@ folder = "Hot"
         let text = toml::to_string_pretty(&file).expect("profiles must encode");
         assert!(!text.contains("correct horse"), "{text}");
         assert!(!text.contains("passphrase"), "{text}");
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(!text.contains("password"), "{text}");
 
         let decoded: ProfileFile = toml::from_str(&text).expect("profiles must decode");
         assert_eq!(
             decoded.profiles[0].ssh,
             Some(SshTunnel {
                 passphrase: String::new(),
+                password: String::new(),
                 ..tunnel
             })
         );
@@ -5345,6 +6225,7 @@ folder = "Hot"
                 identity_file: None,
                 run_as: None,
                 passphrase: String::new(),
+                password: String::new(),
             }),
             ..a_stored_profile()
         };
@@ -5403,6 +6284,8 @@ folder = "Hot"
             srv: None,
             options: None,
             login_database: None,
+            aws_profile: None,
+            aws_region: None,
             schema: None,
             service: None,
             editor_font_size: None,
@@ -5413,11 +6296,13 @@ folder = "Hot"
             color: Some(ConnectionColor::Purple.slug().to_string()),
             mode: None,
             connection_type: None,
+            agent_visible: false,
             confirmed: Vec::new(),
             open_query: None,
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -5507,6 +6392,8 @@ folder = "Hot"
             srv: None,
             options: None,
             login_database: None,
+            aws_profile: None,
+            aws_region: None,
             schema: None,
             service: None,
             editor_font_size: Some(14.0),
@@ -5517,11 +6404,13 @@ folder = "Hot"
             color: None,
             mode: None,
             connection_type: None,
+            agent_visible: false,
             confirmed: Vec::new(),
             open_query: None,
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -5597,6 +6486,8 @@ folder = "Hot"
             srv: None,
             options: None,
             login_database: None,
+            aws_profile: None,
+            aws_region: None,
             schema: None,
             service: None,
             editor_font_size: None,
@@ -5607,11 +6498,13 @@ folder = "Hot"
             color: None,
             mode: None,
             connection_type: None,
+            agent_visible: false,
             confirmed: Vec::new(),
             open_query: None,
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -5733,6 +6626,8 @@ open_objects = []
             srv: None,
             options: None,
             login_database: None,
+            aws_profile: None,
+            aws_region: None,
             schema: None,
             service: None,
             editor_font_size: None,
@@ -5743,11 +6638,13 @@ open_objects = []
             color: None,
             mode: None,
             connection_type: None,
+            agent_visible: false,
             confirmed: Vec::new(),
             open_query: None,
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -5832,6 +6729,7 @@ open_objects = []
             }),
             settings: Some(StoredSettings {
                 theme: Some("Dark".into()),
+                match_system_colors: Some(true),
                 match_system_appearance: Some(true),
                 light_theme: Some("GitHub Light".into()),
                 dark_theme: Some("Dark".into()),
@@ -5859,11 +6757,25 @@ open_objects = []
                 edit_mode: Some("row".into()),
                 map_tiles: Some("allowed".into()),
                 files_order: Some("added".into()),
+                ai_features: Some(true),
+                agent_access: Some(true),
                 custom_keybindings: Some(HashMap::from([(
                     "apply_edits".to_string(),
                     "cmd-shift-s".to_string(),
                 )])),
                 theme_opacity: Some(HashMap::from([("Dark".to_string(), 0.6)])),
+                csv_export: Some(StoredCsvExport {
+                    delimiter: Some(";".into()),
+                    header: Some(false),
+                    null: Some("\\N".into()),
+                    quote: Some("all".into()),
+                    line_end: Some("crlf".into()),
+                    unread: false,
+                }),
+                agent_policy: Some(BTreeMap::from([(
+                    "list_tables".to_string(),
+                    "deny".to_string(),
+                )])),
             }),
             projects: vec![
                 StoredProject {
@@ -5902,6 +6814,8 @@ open_objects = []
                     srv: None,
                     options: None,
                     login_database: None,
+                    aws_profile: None,
+                    aws_region: None,
                     schema: None,
                     service: None,
                     editor_font_size: None,
@@ -5912,11 +6826,13 @@ open_objects = []
                     color: None,
                     mode: None,
                     connection_type: None,
+                    agent_visible: false,
                     confirmed: Vec::new(),
                     open_query: None,
                     ssm: None,
                     proxy: None,
                     kubernetes: None,
+                    cloud_sql: None,
                     open_rows: Vec::new(),
                     recent_files: Vec::new(),
                     recent_added: Vec::new(),
@@ -5959,6 +6875,8 @@ open_objects = []
                     srv: None,
                     options: None,
                     login_database: None,
+                    aws_profile: None,
+                    aws_region: None,
                     schema: None,
                     service: None,
                     editor_font_size: None,
@@ -5969,11 +6887,13 @@ open_objects = []
                     color: None,
                     mode: None,
                     connection_type: None,
+                    agent_visible: false,
                     confirmed: Vec::new(),
                     open_query: None,
                     ssm: None,
                     proxy: None,
                     kubernetes: None,
+                    cloud_sql: None,
                     open_rows: Vec::new(),
                     recent_files: Vec::new(),
                     recent_added: Vec::new(),
@@ -6142,6 +7062,79 @@ open_objects = []
     }
 
     #[test]
+    fn agent_access_is_off_unless_saved_on() {
+        let read = |text: &str| {
+            decode_profiles(text, &[])
+                .expect("the file decodes")
+                .settings
+                .and_then(|settings| settings.agent_access)
+        };
+        assert_eq!(read(""), None);
+        assert_eq!(read("[settings]\ncheck_for_updates = false\n"), None);
+        assert_eq!(read("[settings]\nagent_access = true\n"), Some(true));
+        assert_eq!(read("[settings]\nagent_access = false\n"), Some(false));
+
+        // Written ahead of the tables whichever way it is set, or TOML would
+        // refuse the file.
+        for choice in [Some(true), Some(false)] {
+            let file = ProfileFile {
+                settings: Some(StoredSettings {
+                    agent_access: choice,
+                    custom_keybindings: Some(HashMap::from([(
+                        "apply_edits".to_string(),
+                        "cmd-shift-s".to_string(),
+                    )])),
+                    ..StoredSettings::default()
+                }),
+                ..ProfileFile::default()
+            };
+            let text = toml::to_string_pretty(&file).expect("the file encodes");
+            let decoded: ProfileFile = toml::from_str(&text).expect("the file decodes");
+            assert_eq!(decoded, file, "{text}");
+        }
+    }
+
+    #[test]
+    fn ai_features_and_agent_policy_round_trip_and_default_off() {
+        let decode = |text: &str| {
+            decode_profiles(text, &[])
+                .expect("the file decodes")
+                .settings
+                .unwrap_or_default()
+        };
+        // Absent and `agent_access = true` alone both leave `ai_features` off.
+        assert_eq!(decode("").ai_features, None);
+        assert_eq!(
+            decode("[settings]\nagent_access = true\n").ai_features,
+            None
+        );
+        assert_eq!(
+            decode("[settings]\nai_features = true\n").ai_features,
+            Some(true)
+        );
+
+        let file = ProfileFile {
+            settings: Some(StoredSettings {
+                ai_features: Some(true),
+                agent_access: Some(true),
+                custom_keybindings: Some(HashMap::from([(
+                    "apply_edits".to_string(),
+                    "cmd-shift-s".to_string(),
+                )])),
+                agent_policy: Some(BTreeMap::from([
+                    ("list_tables".to_string(), "deny".to_string()),
+                    ("execute_sql_writes".to_string(), "auto".to_string()),
+                ])),
+                ..StoredSettings::default()
+            }),
+            ..ProfileFile::default()
+        };
+        let text = toml::to_string_pretty(&file).expect("the file encodes");
+        let decoded: ProfileFile = toml::from_str(&text).expect("the file decodes");
+        assert_eq!(decoded, file, "{text}");
+    }
+
+    #[test]
     fn an_unparsable_profile_file_is_an_error_rather_than_an_empty_list() {
         // The empty list is what the next save writes back, so a parse error
         // that reads as "no profiles" is a parse error that deletes them.
@@ -6192,18 +7185,27 @@ open_objects = []
             "dbdelve",
             "dbdelve-dev",
             "dbdelve-x.ssh-passphrase",
+            "dbdelve-x.ssh-password",
             "dbdelve-x.proxy-password",
         ] {
-            for service in [passphrase_service(variant), proxy_password_service(variant)] {
+            for service in [
+                passphrase_service(variant),
+                ssh_password_service(variant),
+                proxy_password_service(variant),
+            ] {
                 assert_ne!(service, variant);
                 let suffix = service.strip_prefix("dbdelve-").unwrap_or(&service);
                 assert!(unsafe_component(suffix).is_some(), "{service}");
             }
         }
-        assert_ne!(
+        let services = [
             passphrase_service("dbdelve"),
-            proxy_password_service("dbdelve")
-        );
+            ssh_password_service("dbdelve"),
+            proxy_password_service("dbdelve"),
+        ];
+        for (at, service) in services.iter().enumerate() {
+            assert!(!services[at + 1..].contains(service), "{service}");
+        }
     }
 
     #[test]
@@ -6707,7 +7709,7 @@ open_objects = []
                         scope.spawn(move || {
                             let result = write_file_with(path, sql, |from, to| {
                                 ready.wait();
-                                rename_query(from, to)
+                                rename_no_replace(from, to)
                             });
                             (sql, result)
                         })
@@ -6867,6 +7869,8 @@ active = true
             srv: None,
             options: None,
             login_database: None,
+            aws_profile: None,
+            aws_region: None,
             schema: None,
             service: None,
             editor_font_size: Some(15.0),
@@ -6877,11 +7881,13 @@ active = true
             color: None,
             mode: None,
             connection_type: None,
+            agent_visible: false,
             confirmed: Vec::new(),
             open_query: Some("daily".into()),
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -7529,6 +8535,8 @@ name = \"accounts\"
             srv: None,
             options: None,
             login_database: None,
+            aws_profile: None,
+            aws_region: None,
             schema: None,
             service: None,
             editor_font_size: None,
@@ -7539,11 +8547,13 @@ name = \"accounts\"
             color: None,
             mode: None,
             connection_type: None,
+            agent_visible: false,
             confirmed: Vec::new(),
             open_query: None,
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),
@@ -7675,6 +8685,8 @@ name = \"accounts\"
             srv: None,
             options: None,
             login_database: None,
+            aws_profile: None,
+            aws_region: None,
             schema: None,
             service: None,
             editor_font_size: None,
@@ -7685,11 +8697,13 @@ name = \"accounts\"
             color: None,
             mode: None,
             connection_type: None,
+            agent_visible: false,
             confirmed: Vec::new(),
             open_query: None,
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             open_rows: Vec::new(),
             recent_files: Vec::new(),
             recent_added: Vec::new(),

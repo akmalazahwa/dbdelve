@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod actions;
+mod agent;
 mod channel;
 mod completion;
 mod connection_form;
@@ -28,6 +29,7 @@ mod prompt;
 mod redis_cmd;
 mod result_grid;
 mod scroller;
+mod selectable;
 mod session;
 mod settings_panel;
 mod sidebar;
@@ -77,13 +79,14 @@ use actions::{
     NextProfile, NextResult, NextTab, OpenLogsFolder, OpenReference, OpenSettings, OpenSqlFiles,
     PreviousEdit, PreviousPage, PreviousProfile, PreviousResult, PreviousTab, Quit,
     RefreshConnection, RefreshRelation, RefuseEdit, RemoveFilter, RequestWriteMode,
-    ResetConfirmations, ResetEditorZoom, RollbackTransaction, RunQuery, SaveQuery, SaveQueryAs,
-    SearchEverything, SelectDatabase, SelectTheme, SetDefault, SetDefaultRowLimit, SetEmpty,
-    SetFilterColumn, SetFilterOperator, SetFilterRaw, SetMode, SetNull, SetQueryLimit, SetRowLimit,
-    ShowAll, ShowAllColumns, ShowEditor, ShowMessages, ShowReferences, SortActiveColumn,
-    SortColumn, SubmitConnection, SwitchConnection, ToggleAutoCommit, ToggleComment,
-    ToggleFilterJoin, ToggleJsonResults, ToggleNextJoin, TogglePinColumn, ToggleResults,
-    ToggleRowEdit, ToggleRowPanel, ToggleSidebar, ToggleStructure, ZoomEditorIn, ZoomEditorOut,
+    ResetConfirmations, ResetEditorZoom, RevertCell, RollbackTransaction, RunQuery, SaveQuery,
+    SaveQueryAs, SearchEverything, SelectDatabase, SelectTheme, SetDefault, SetDefaultRowLimit,
+    SetEmpty, SetFilterColumn, SetFilterOperator, SetFilterRaw, SetMode, SetNull, SetQueryLimit,
+    SetRowLimit, ShowAll, ShowAllColumns, ShowEditor, ShowMessages, ShowReferences,
+    SortActiveColumn, SortColumn, SubmitConnection, SwitchConnection, ToggleAutoCommit,
+    ToggleComment, ToggleFilterJoin, ToggleJsonResults, ToggleMapResults, ToggleNextJoin,
+    TogglePinColumn, ToggleResults, ToggleRowEdit, ToggleRowPanel, ToggleSidebar, ToggleStructure,
+    ZoomEditorIn, ZoomEditorOut,
 };
 use completion::SchemaCompletions;
 use connection_form::{ConnectionForm, default_profile_name};
@@ -162,18 +165,14 @@ fn connection_config_from(
         return Ok(None);
     }
 
-    let missing = [
-        ("PGHOST", &host),
-        ("PGDATABASE", &database),
-        ("PGUSER", &user),
-    ]
-    .into_iter()
-    .filter_map(|(name, value)| value.is_none().then_some(name))
-    .collect::<Vec<_>>();
+    let missing = [("PGHOST", &host), ("PGDATABASE", &database)]
+        .into_iter()
+        .filter_map(|(name, value)| value.is_none().then_some(name))
+        .collect::<Vec<_>>();
 
     // Destructured rather than unwrapped, so the compiler -- not a list of
     // names twenty lines up -- is what guarantees these are present.
-    let (Some(host), Some(database), Some(user)) = (host, database, user) else {
+    let (Some(host), Some(database)) = (host, database) else {
         return Err(format!(
             "Connection configuration is missing {}.",
             missing.join(", ")
@@ -204,7 +203,8 @@ fn connection_config_from(
         host,
         port,
         database,
-        user,
+        // Blank signs in as the system login, as psql does without `PGUSER`.
+        user: user.unwrap_or_default(),
         password: variable("PGPASSWORD").unwrap_or_default(),
         password_command: None,
         sslmode,
@@ -216,10 +216,12 @@ fn connection_config_from(
         ssm: None,
         proxy: None,
         kubernetes: None,
+        cloud_sql: None,
         ssh: None,
         schema: None,
         time_zone: None,
         properties: Properties::default(),
+        read_only: false,
     })))
 }
 
@@ -231,6 +233,11 @@ fn main() {
     // which must answer and exit before anything else starts.
     if let Some(status) = db::askpass(std::env::args_os().nth(1).as_deref()) {
         std::process::exit(status);
+    }
+    // The agent shim speaks MCP on stdio and must never open a window or reach
+    // GPUI, on any OS, so it is decided before anything else starts.
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "mcp") {
+        std::process::exit(agent::shim::run());
     }
     logging::install_panic_log();
     logging::install();
@@ -335,7 +342,10 @@ fn main() {
         // `ui::titlebar` then draws the buttons itself; asking for
         // `WindowDecorations::Client` everywhere would drop the seam on KDE
         // and Sway too, at the cost of their native bar.
+        let (window_bounds, display_id) = store::window::restore(cx).unzip();
         let options = WindowOptions {
+            window_bounds,
+            display_id: display_id.flatten(),
             window_background: theme.window_background(),
             titlebar: Some(TitlebarOptions {
                 title: Some(channel::Channel::current().display_name().into()),
@@ -358,6 +368,9 @@ fn main() {
                     .filter(|id| !id.is_empty())
                     .unwrap_or_else(|| channel::Channel::current().slug().into()),
             ),
+            // Wayland reads the icon from the desktop entry; only X11 takes it here.
+            #[cfg(target_os = "linux")]
+            icon: window_icon(),
             ..Default::default()
         };
 
@@ -516,6 +529,7 @@ pub(crate) fn app_menus(imports_rows: bool) -> Vec<Menu> {
                 MenuItem::action("Toggle Row Panel", ToggleRowPanel),
                 MenuItem::action("Toggle Row Panel Edit Mode", ToggleRowEdit),
                 MenuItem::action("Toggle Table / JSON", ToggleJsonResults),
+                MenuItem::action("Toggle Table / Map", ToggleMapResults),
                 MenuItem::action("Toggle Data / Structure", ToggleStructure),
                 MenuItem::separator(),
                 MenuItem::action("Zoom In", ZoomEditorIn),
@@ -545,6 +559,19 @@ pub(crate) fn app_menus(imports_rows: bool) -> Vec<Menu> {
         .collect(),
     }])
     .collect()
+}
+
+/// A failed decode leaves the window without an icon rather than failing to open.
+#[cfg(target_os = "linux")]
+fn window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
+    let png: &[u8] = match channel::Channel::current() {
+        channel::Channel::Stable => include_bytes!("../assets/linux/icons/dbdelve-128.png"),
+        channel::Channel::Nightly => {
+            include_bytes!("../assets/linux/icons/dbdelve-nightly-128.png")
+        }
+    };
+    let image = image::load_from_memory_with_format(png, image::ImageFormat::Png).ok()?;
+    Some(std::sync::Arc::new(image.into_rgba8()))
 }
 
 #[cfg(test)]
@@ -619,9 +646,30 @@ mod tests {
     }
 
     #[test]
+    fn the_variables_need_no_pguser() {
+        let config = connection_config_from(&|name| match name {
+            "PGHOST" => Some("db.example.test".to_string()),
+            "PGDATABASE" => Some("orders".to_string()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(config.server().unwrap().user, "");
+    }
+
+    #[test]
     fn an_empty_pgservice_names_nothing() {
         let config =
             connection_config_from(&|name| (name == "PGSERVICE").then(String::new)).unwrap();
         assert_eq!(config, None);
+    }
+
+    /// X11's core request is capped at 65535 words unless BIG-REQUESTS is on, and
+    /// `_NET_WM_ICON` is the size pair plus one word per pixel.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_window_icon_fits_a_core_x11_request() {
+        let icon = super::window_icon().expect("the bundled icon decodes");
+        assert!(2 + icon.width() * icon.height() < 65_535 - 8);
     }
 }

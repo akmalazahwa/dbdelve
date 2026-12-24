@@ -18,12 +18,14 @@ legacy Postgres(
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             schema: None,
             time_zone: None,
             properties: Properties {
                 application_name: None,
                 connect_timeout: None,
             },
+            read_only: false,
         },
         service: None,
     },
@@ -63,6 +65,7 @@ pg Postgres(
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             schema: Some(
                 "billing",
             ),
@@ -71,6 +74,7 @@ pg Postgres(
                 application_name: None,
                 connect_timeout: None,
             },
+            read_only: false,
         },
         service: None,
     },
@@ -93,12 +97,14 @@ alias Postgres(
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             schema: None,
             time_zone: None,
             properties: Properties {
                 application_name: None,
                 connect_timeout: None,
             },
+            read_only: false,
         },
         service: Some(
             "reports",
@@ -124,12 +130,14 @@ mysql MySql(
         ssm: None,
         proxy: None,
         kubernetes: None,
+        cloud_sql: None,
         schema: None,
         time_zone: None,
         properties: Properties {
             application_name: None,
             connect_timeout: None,
         },
+        read_only: false,
     },
 )
 maria MariaDb(
@@ -151,12 +159,14 @@ maria MariaDb(
         ssm: None,
         proxy: None,
         kubernetes: None,
+        cloud_sql: None,
         schema: None,
         time_zone: None,
         properties: Properties {
             application_name: None,
             connect_timeout: None,
         },
+        read_only: false,
     },
 )
 lite Sqlite {
@@ -215,6 +225,7 @@ mssql SqlServer(
         ssm: None,
         proxy: None,
         kubernetes: None,
+        cloud_sql: None,
         schema: Some(
             "dbo",
         ),
@@ -223,6 +234,7 @@ mssql SqlServer(
             application_name: None,
             connect_timeout: None,
         },
+        read_only: false,
     },
 )
 mongo MongoDb(
@@ -243,18 +255,22 @@ mongo MongoDb(
             ssm: None,
             proxy: None,
             kubernetes: None,
+            cloud_sql: None,
             schema: None,
             time_zone: None,
             properties: Properties {
                 application_name: None,
                 connect_timeout: None,
             },
+            read_only: false,
         },
         srv: true,
         options: "retryWrites=true&w=majority",
         login_database: Some(
             "admin",
         ),
+        aws_profile: "",
+        aws_region: "",
     },
 )
 redis Redis(
@@ -276,12 +292,14 @@ redis Redis(
         ssm: None,
         proxy: None,
         kubernetes: None,
+        cloud_sql: None,
         schema: None,
         time_zone: None,
         properties: Properties {
             application_name: None,
             connect_timeout: None,
         },
+        read_only: false,
     },
 )
 clk ClickHouse(
@@ -314,12 +332,14 @@ clk ClickHouse(
         ssm: None,
         proxy: None,
         kubernetes: None,
+        cloud_sql: None,
         schema: None,
         time_zone: None,
         properties: Properties {
             application_name: None,
             connect_timeout: None,
         },
+        read_only: false,
     },
 )
 proxied MySql(
@@ -349,11 +369,13 @@ proxied MySql(
             },
         ),
         kubernetes: None,
+        cloud_sql: None,
         schema: None,
         time_zone: None,
         properties: Properties {
             application_name: None,
             connect_timeout: None,
         },
+        read_only: false,
     },
 )

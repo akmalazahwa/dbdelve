@@ -6,10 +6,10 @@
 use super::*;
 
 use super::sidebar::new_query_binding;
-use crate::db::{ColumnDefinition, Structure};
+use crate::db::{ColumnDefinition, RoutineKind, Structure};
 use crate::explorer::Pin;
 use crate::session::{
-    AfterEdits, Binding, BoundSession, Explained, Finished, Queue, Routed, TabKey,
+    AfterEdits, Binding, BoundSession, Explained, Finished, OpenRoutine, Queue, Routed, TabKey,
 };
 use crate::sidebar::{
     NodeAction, NodeKind, SelectedNode, SelectionAction, schema_row_is_a_database,
@@ -183,7 +183,17 @@ impl Workspace {
             profile.session.structure_requests.insert(id, 0);
         }
         let body = match opened {
-            OpenedObject::Routine { routine, .. } => ObjectBody::Routine(routine),
+            OpenedObject::Routine { routine, .. } => {
+                let definition = if target.reads_routine_ddl() {
+                    DdlText::Loading
+                } else {
+                    DdlText::Ready(routine.definition.clone())
+                };
+                ObjectBody::Routine(OpenRoutine {
+                    routine,
+                    definition,
+                })
+            }
             OpenedObject::Structure { origin, .. } => {
                 let grid = structure_grid::new_grid(engine.syntax(), window, cx);
                 if let Some(loaded) = &known {
@@ -227,7 +237,7 @@ impl Workspace {
                     structure: StructureState::Loading,
                     results: result_grid::new_grid(window, cx),
                     query: QueryState::Idle,
-                    json_results: None,
+                    result_views: Default::default(),
                     sort: Vec::new(),
                     sorting,
                     edit_mode,
@@ -325,7 +335,19 @@ impl Workspace {
                 self.show_users(cx);
                 return;
             }
-            ObjectBody::Routine(_) => return,
+            // As a structure is, where the catalog did not bring it.
+            ObjectBody::Routine(open) => {
+                let asked = self
+                    .profile()
+                    .is_some_and(|profile| profile.session.structure_requests.contains_key(&id));
+                if self.target().reads_routine_ddl()
+                    && (!asked || matches!(open.definition, DdlText::Failed(_)))
+                {
+                    let (name, kind) = (open.routine.name.clone(), open.routine.kind);
+                    self.load_routine(id, schema, name, kind, cx);
+                }
+                return;
+            }
         };
         // A tab restored from a snapshot is `Complete` over rows nothing has
         // checked against the server, so it gets exactly one run -- and its
@@ -430,6 +452,40 @@ impl Workspace {
         else {
             return;
         };
+        // Keep the displayed page and controls together when metadata failed.
+        // An unknown key is different from a successfully read keyless table.
+        if connected
+            && page_needs_structure(profile.config.target(), structure, new_offset, &new_sort)
+        {
+            // The snapshot still shows the old page. A page turn cannot
+            // commit an offset until the pending metadata request succeeds.
+            // A refresh of the current page resumes on metadata arrival.
+            if matches!(structure, StructureState::Loading) {
+                if *offset != new_offset {
+                    self.note(
+                        "Wait for the table structure before changing pages.".into(),
+                        cx,
+                    );
+                }
+                return;
+            }
+            *stale = false;
+            let message = "Could not load the table key. Refresh the structure or choose a server sort before changing pages.";
+            match refuse(query, message) {
+                Some(note) => self.note(note, cx),
+                None => cx.notify(),
+            }
+            return;
+        }
+        // A deferred refresh may restore its rows on Cancel only while they
+        // still describe this request. A page turn can arrive before the key.
+        if *filter != new_filter
+            || *sort != new_sort
+            || *limit != new_limit
+            || *offset != new_offset
+        {
+            *stale = false;
+        }
         *filter = new_filter;
         *sort = new_sort;
         *limit = new_limit;
@@ -461,7 +517,15 @@ impl Workspace {
             // connection is not open. A reconnect reloads the tab in front,
             // and any other on its next visit. `stale` is left for the run the
             // structure's arrival makes, which is this one, deferred.
-            StructureState::Loading if engine.pages_by_key() && connected => return,
+            StructureState::Loading if engine.pages_by_key() && connected => {
+                // When the profile is in the background at completion,
+                // load_relation must still see a request to run on return.
+                // Only an unchanged refresh can retain a completed snapshot.
+                if !*stale && matches!(query, QueryState::Complete { .. }) {
+                    *query = QueryState::Idle;
+                }
+                return;
+            }
             _ => Vec::new(),
         };
 
@@ -769,6 +833,27 @@ impl Workspace {
         }
     }
 
+    /// The argument types of the routine `target` names, `None` where it names
+    /// no routine.
+    pub(crate) fn routine_arguments(
+        &self,
+        profile: &str,
+        database: Option<&str>,
+        target: ExplorerTarget,
+    ) -> Option<String> {
+        let ExplorerTarget::Routine {
+            schema_index,
+            routine_index,
+        } = target
+        else {
+            return None;
+        };
+        let profile = self.profiles.iter().find(|found| found.id == profile)?;
+        let schema = catalog_in(profile, database)?.schemas.get(schema_index)?;
+        let routine = schema.routines.get(routine_index)?;
+        Some(routine.identity_arguments.clone())
+    }
+
     /// What `action` does to `node`, from a menu or the palette alike. The
     /// node's connection comes to the front first, so the gate, the mode and
     /// the engine anything it sends meets are that connection's. Nothing here
@@ -785,6 +870,9 @@ impl Workspace {
             NodeAction::CopyName(name) => {
                 views::copy_to_clipboard(ClipboardItem::new_string(name), cx)
             }
+            // The connection stays where it is: bringing it to the front can
+            // connect it and run its tab, and a copy sends nothing.
+            NodeAction::CopyDdl => self.copy_routine(node, cx),
             NodeAction::ShowDdl => {
                 if !self.make_front(&node.profile, cx) {
                     return;
@@ -1303,6 +1391,58 @@ impl Workspace {
         .detach();
     }
 
+    /// Copy the definition of the routine `node` names. The catalog already
+    /// holds it, so nothing is read. Found by what it is and not by where
+    /// `leaf` points: a catalog read since the menu opened can have moved it.
+    fn copy_routine(&mut self, node: &SelectedNode, cx: &mut Context<Self>) {
+        let Some(ObjectKind::Routine(kind)) = node.leaf.map(|leaf| leaf.kind) else {
+            return;
+        };
+        let definition = self
+            .profiles
+            .iter()
+            .find(|found| found.id == node.profile)
+            .and_then(|profile| catalog_in(profile, node.database.as_deref()))
+            .and_then(|catalog| {
+                catalog
+                    .schemas
+                    .iter()
+                    .find(|schema| Some(&schema.name) == node.schema.as_ref())
+            })
+            .and_then(|schema| {
+                schema.routines.iter().find(|routine| {
+                    routine.kind == kind
+                        && routine.name == node.name
+                        && Some(&routine.identity_arguments) == node.arguments.as_ref()
+                })
+            })
+            .map(|routine| routine.definition.clone());
+        match definition {
+            Some(definition) => self.copy_routine_definition(&node.name, definition, cx),
+            None => {
+                self.clear_notice();
+                self.note(format!("{} is no longer in the catalog.", node.name), cx);
+            }
+        }
+    }
+
+    /// Put a routine's definition on the clipboard, or say the server gave
+    /// none, as it does for an encrypted one or a user who may not read it.
+    pub(crate) fn copy_routine_definition(
+        &mut self,
+        name: &str,
+        definition: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_notice();
+        if definition.is_empty() {
+            self.note(format!("The server returned no definition for {name}."), cx);
+            return;
+        }
+        views::copy_to_clipboard(ClipboardItem::new_string(definition), cx);
+        self.confirm("Copied the definition.".into(), cx);
+    }
+
     /// Open the `Show DDL` dialog over `schema.relation` of `database` (`None`
     /// for the profile's own): the text is read over that database's
     /// connection and drawn read-only. It is not a buffer, so nothing in it
@@ -1427,6 +1567,69 @@ impl Workspace {
         self.confirm("Copied the CREATE statement.".into(), cx);
     }
 
+    /// Read the whole statement of the routine the tab `id` shows. Asked for
+    /// and answered as [`Self::load_structure`] is, sharing its numbering: a
+    /// tab is one or the other.
+    fn load_routine(
+        &mut self,
+        id: u64,
+        schema: String,
+        name: String,
+        kind: RoutineKind,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.profile_mut() else {
+            return;
+        };
+        let routed = profile.connection_for(Tab::Object(id));
+        if !routed.is_available() {
+            return;
+        }
+        let profile_id = profile.id.clone();
+        let generation = profile.generation;
+        profile.session.last_structure_request += 1;
+        let request = profile.session.last_structure_request;
+        profile.session.structure_requests.insert(id, request);
+        // A retry clears the error it answers, or a visit before it lands
+        // would read the tab as failed and ask again.
+        let tab = profile.session.objects.iter_mut().find(|tab| tab.id == id);
+        if let Some(ObjectBody::Routine(open)) = tab.map(|tab| &mut tab.body) {
+            open.definition = DdlText::Loading;
+            cx.notify();
+        }
+        let task = self.run_routed(
+            &profile_id,
+            generation,
+            routed,
+            move |connection| connection.routine_ddl(&schema, &name, kind),
+            cx,
+        );
+        cx.spawn(async move |workspace, cx| {
+            let result = task.await;
+            workspace
+                .update(cx, |workspace, cx| {
+                    let Some(profile) = workspace.issued_to(&profile_id, generation) else {
+                        return;
+                    };
+                    if profile.session.structure_requests.get(&id) != Some(&request) {
+                        return;
+                    }
+                    let tab = profile.session.objects.iter_mut().find(|tab| tab.id == id);
+                    if let Some(ObjectBody::Routine(open)) = tab.map(|tab| &mut tab.body) {
+                        open.definition = match result {
+                            Ok(ddl) => DdlText::Ready(ddl),
+                            Err(error) => {
+                                DdlText::Failed(format!("Could not read the definition: {error}"))
+                            }
+                        };
+                        cx.notify();
+                    }
+                })
+                .ok();
+        })
+        .detach();
+    }
+
     pub(crate) fn load_structure(
         &mut self,
         id: u64,
@@ -1440,6 +1643,23 @@ impl Workspace {
         let routed = profile.connection_for(Tab::Object(id));
         if !routed.is_available() {
             return;
+        }
+        // On a retry, defer the current page exactly as on its first load.
+        // The completion handler will resume it once, even after a failure.
+        if let Some(ObjectBody::Relation {
+            structure,
+            offset,
+            sort,
+            ..
+        }) = profile
+            .session
+            .objects
+            .iter_mut()
+            .find(|tab| tab.id == id)
+            .map(|tab| &mut tab.body)
+            && page_needs_structure(profile.config.target(), structure, *offset, sort)
+        {
+            *structure = StructureState::Loading;
         }
         let profile_id = profile.id.clone();
         let generation = profile.generation;
@@ -2809,7 +3029,7 @@ impl Workspace {
             Tab::Query(id) => {
                 if let Some(query_tab) = profile.session.query_tab_mut(id) {
                     query_tab.query = restored_state(&snapshot);
-                    if let Some((plan, showing)) = Explained::restored(&snapshot) {
+                    if let Some((plan, showing)) = Explained::restored(&snapshot, engine) {
                         query_tab.plan = Some(plan);
                         query_tab.showing_plan = showing;
                         if showing {
@@ -3379,11 +3599,62 @@ fn relation_kind_label(kind: RelationKind) -> &'static str {
     }
 }
 
+/// A failed metadata read must not turn an unsorted page turn into a
+/// different arbitrary prefix. Keep the first preview available for diagnosis.
+fn page_needs_structure(
+    target: crate::db::Target,
+    structure: &StructureState,
+    offset: usize,
+    sort: &[SortKey],
+) -> bool {
+    target == crate::db::Target::built_in(crate::db::Engine::SqlServer)
+        && offset > 0
+        && sort.is_empty()
+        && matches!(
+            structure,
+            StructureState::Loading | StructureState::Failed(_)
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     use crate::db::{Routine, RoutineKind, Schema};
+
+    #[test]
+    fn a_failed_sql_server_key_lookup_cannot_silently_page_an_arbitrary_prefix() {
+        use crate::db::{Engine, Target};
+        let server = Target::built_in(Engine::SqlServer);
+        let failed = StructureState::Failed("permission denied".into());
+        assert!(page_needs_structure(server, &failed, 10, &[]));
+        assert!(page_needs_structure(
+            server,
+            &StructureState::Loading,
+            10,
+            &[]
+        ));
+        let sort = [SortKey {
+            expression: "id".into(),
+            ascending: true,
+        }];
+        assert!(!page_needs_structure(server, &failed, 10, &sort));
+        assert!(!page_needs_structure(
+            server,
+            &StructureState::Loading,
+            10,
+            &sort
+        ));
+        assert!(!page_needs_structure(server, &failed, 0, &[]));
+        let keyless = StructureState::Loaded(Structure::default());
+        assert!(!page_needs_structure(server, &keyless, 10, &[]));
+        assert!(!page_needs_structure(
+            Target::built_in(Engine::Postgres),
+            &failed,
+            10,
+            &[]
+        ));
+    }
 
     fn stored(name: &str, routine: bool) -> store::StoredObject {
         store::StoredObject {
@@ -3723,6 +3994,7 @@ mod tests {
 
     fn definition(name: &str, nullable: bool, default: Option<&str>) -> ColumnDefinition {
         ColumnDefinition {
+            choices: Vec::new(),
             name: name.to_string(),
             data_type: "text".to_string(),
             nullable,

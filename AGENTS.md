@@ -107,7 +107,7 @@ require it, stop and raise it instead.
 3. **No environment-specific behaviour.** No vendor binary names in error
    strings, no assumption that a loopback host means plaintext, no hardcoded
    ports or hostnames. DBDelve is a generic client. The one named host is
-   OpenStreetMap's tile server, for the row panel's street map: opt-in
+   OpenStreetMap's tile server, for the street map under spatial values: opt-in
    (`MapTiles`), asked only after the user allows it, for tiles and nothing
    else (`docs/agents/ui.md`, "The map").
 
@@ -381,9 +381,10 @@ Read the file a task touches before changing that area:
 - `docs/agents/stack.md`: **dependencies**: why each `default-features = false`,
   how the tokio-based drivers stay off GPUI's executor, and where the MongoDB
   and Redis code lives.
-- `docs/agents/ssh-tunnels.md`: **SSH tunnels, SSM and proxies**: the
-  system-`ssh` forward, its readiness check, watchdog and TLS naming, the ODBC
-  string rewrite, and the SSM and SOCKS5/HTTP proxy forwards.
+- `docs/agents/ssh-tunnels.md`: **SSH tunnels, SSM, proxies, Kubernetes and
+  Cloud SQL**: the system-`ssh` forward, its readiness check, watchdog and TLS
+  naming, the ODBC string rewrite, the SSM and SOCKS5/HTTP proxy forwards, and
+  the `kubectl` and `cloud-sql-proxy` children.
 - `docs/agents/dev-databases.md`: **dev databases** beyond the URLs above:
   SQLite and DuckDB seeds, Snowflake's mock and live tests, Db2 and psqlODBC
   through the bridge, moving ports, and telling a half-seeded container from a
