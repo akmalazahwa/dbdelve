@@ -24,6 +24,10 @@ on:
         type: choice
         options: [stable, nightly]
         default: stable
+      include_macos:
+        description: Build macOS (.dmg) asset (untick if macOS runners are congested)
+        type: boolean
+        default: true
 
 # Only the job that publishes needs the token; it asks for its own write.
 permissions: {}
@@ -45,6 +49,7 @@ jobs:
       publish: ${{ steps.version.outputs.publish }}
       build: ${{ steps.version.outputs.build }}
       previous: ${{ steps.version.outputs.previous }}
+      include_macos: ${{ steps.version.outputs.include_macos }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -92,6 +97,7 @@ jobs:
             echo "publish=$PUBLISH"
             echo "build=$BUILD"
             echo "previous=$PREVIOUS"
+            echo "include_macos=${INCLUDE_MACOS:-true}"
           } >> "$GITHUB_OUTPUT"
           [[ "$BUILD" == true && "$PUBLISH" == true ]] || exit 0
           # An existing tag means Cargo.toml was not bumped since the last
@@ -115,6 +121,7 @@ jobs:
         env:
           CHANNEL: ${{ inputs.channel }}
           PUBLISH: ${{ inputs.publish }}
+          INCLUDE_MACOS: ${{ inputs.include_macos }}
           RUN_NUMBER: ${{ github.run_number }}
           GH_TOKEN: ${{ github.token }}
 
@@ -177,7 +184,7 @@ jobs:
 
   macos:
     needs: version
-    if: needs.version.outputs.build == 'true'
+    if: needs.version.outputs.build == 'true' && needs.version.outputs.include_macos == 'true'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -261,7 +268,14 @@ jobs:
   # Signs assets with minisign when UPDATE_SIGNING_KEY is configured; otherwise
   # skips signing so fork releases work out of the box without auto-update keys.
   sign:
-    needs: [linux, macos, windows]
+    needs: [version, linux, macos, windows]
+    # Use always() so skipping the optional macOS job does not skip sign/release.
+    if: |
+      always() &&
+      needs.version.outputs.build == 'true' &&
+      needs.linux.result == 'success' &&
+      needs.windows.result == 'success' &&
+      (needs.macos.result == 'success' || needs.version.outputs.include_macos != 'true')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -342,13 +356,17 @@ jobs:
           if compgen -G "dist/*.minisig" > /dev/null; then
             HAS_SIGS=true
           fi
-          for ASSET in \
-            "$SLUG-$VERSION-linux-x86_64.tar.gz" \
-            "$SLUG-$VERSION-x86_64.AppImage" \
-            "$SLUG-$VERSION-linux-amd64.deb" \
-            "$DMG" \
-            "$SLUG-$VERSION-windows-x86_64.zip" \
-            "$SLUG-$VERSION-windows-x86_64-setup.exe"; do
+          ASSETS=(
+            "$SLUG-$VERSION-linux-x86_64.tar.gz"
+            "$SLUG-$VERSION-x86_64.AppImage"
+            "$SLUG-$VERSION-linux-amd64.deb"
+            "$SLUG-$VERSION-windows-x86_64.zip"
+            "$SLUG-$VERSION-windows-x86_64-setup.exe"
+          )
+          if [[ "$INCLUDE_MACOS" == true ]]; then
+            ASSETS+=("$DMG")
+          fi
+          for ASSET in "${ASSETS[@]}"; do
             if [[ ! -f "dist/$ASSET" ]]; then
               echo "no $ASSET among the built assets" >&2
               ls dist >&2
@@ -375,6 +393,7 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
           PRERELEASE: ${{ needs.version.outputs.prerelease }}
           PREVIOUS: ${{ needs.version.outputs.previous }}
+          INCLUDE_MACOS: ${{ needs.version.outputs.include_macos }}
 
   # Nightlies are not kept: the newest 14 stay, and older ones go with their
   # tags. Only nightly tags are matched, so a stable release is never touched.
