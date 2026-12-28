@@ -4050,7 +4050,7 @@ impl Workspace {
                                     let idx = selected.unwrap_or(0);
                                     button(
                                         "rollback-selected-tx-history",
-                                        format!("Roll back to #{}", idx + 1),
+                                        format!("Undo from #{}", idx + 1),
                                         Tone::Quiet,
                                         Control::Standard,
                                         t,

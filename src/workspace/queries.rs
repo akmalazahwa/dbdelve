@@ -2382,9 +2382,10 @@ impl Workspace {
             && binding.is_none()
             && lane.is_none()
             && explain.is_none()
-            && profile
-                .transaction_in_flight
-                .is_some_and(|other| other != tab)
+            && (profile.tx_control_in_flight
+                || profile
+                    .transaction_in_flight
+                    .is_some_and(|other| other != tab))
             && sql::leaves(engine, &sql).transaction.is_some()
         {
             profile.session.tab_notice = Some((

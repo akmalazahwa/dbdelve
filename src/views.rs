@@ -4217,8 +4217,8 @@ pub(crate) fn apply_label(mode: Option<EditMode>) -> &'static str {
 /// way to end one that is open.
 ///
 /// Only where the engine has a transaction for the user to drive, and only on
-/// a live connection: every control here writes a statement into the buffer
-/// and runs it, and with nothing connected there is nothing to run it on.
+/// a live connection: controls run directly in the background on the
+/// connection's own session, and with nothing connected there is nothing to run.
 pub(crate) fn render_transaction(
     profile: &Profile,
     cx: &mut Context<Workspace>,
@@ -4227,10 +4227,11 @@ pub(crate) fn render_transaction(
         return None;
     }
     let t = *theme(cx);
-    let (auto_commit, open, is_production) = (
+    let (auto_commit, open, is_production, busy) = (
         profile.auto_commit,
         profile.in_transaction,
         profile.connection_type.is_production(),
+        profile.tx_control_in_flight,
     );
     let tx_count = profile.transaction_entries.len();
     // Only Roll back ends a failed transaction: a COMMIT would roll it back.
@@ -4276,19 +4277,20 @@ pub(crate) fn render_transaction(
             )
         }));
     }
-    if open {
+    if open || busy {
         control = control
             .child(
                 div()
                     .flex_shrink_0()
                     .whitespace_nowrap()
                     .text_color(t.text_muted)
-                    .child(match failed {
-                        true => "failed",
-                        false => "open",
+                    .child(match (busy, failed) {
+                        (true, _) => "working…",
+                        (false, true) => "failed",
+                        (false, false) => "open",
                     }),
             )
-            .children((!failed).then(|| {
+            .children((open && !failed).then(|| {
                 button(
                     "commit-transaction",
                     "Commit",
@@ -4296,11 +4298,12 @@ pub(crate) fn render_transaction(
                     Control::Compact,
                     t,
                 )
+                .disabled(busy)
                 .on_click(cx.listener(|workspace, _: &ClickEvent, window, cx| {
                     workspace.commit_transaction(&CommitTransaction, window, cx);
                 }))
             }))
-            .child(
+            .children(open.then(|| {
                 button(
                     "rollback-transaction",
                     "Roll back",
@@ -4308,11 +4311,12 @@ pub(crate) fn render_transaction(
                     Control::Compact,
                     t,
                 )
+                .disabled(busy)
                 .on_click(cx.listener(|workspace, _: &ClickEvent, window, cx| {
                     workspace.rollback_transaction(&RollbackTransaction, window, cx);
-                })),
-            )
-            .children(is_production.then(|| {
+                }))
+            }))
+            .children((open && is_production).then(|| {
                 button(
                     "tx-history",
                     format!("History ({tx_count})"),
@@ -4320,6 +4324,7 @@ pub(crate) fn render_transaction(
                     Control::Compact,
                     t,
                 )
+                .disabled(busy)
                 .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
                     workspace.toggle_tx_history(cx);
                 }))

@@ -596,6 +596,7 @@ impl Workspace {
             savepoint_counter: 0,
             transaction_sends: Arc::default(),
             transaction_in_flight: None,
+            tx_control_in_flight: false,
             connected_script: String::new(),
             listings: 0,
             auto_commit: true,
@@ -703,6 +704,7 @@ impl Workspace {
             savepoint_counter: 0,
             transaction_sends: Arc::default(),
             transaction_in_flight: None,
+            tx_control_in_flight: false,
             connected_script: String::new(),
             listings: 0,
             auto_commit: true,
@@ -2157,6 +2159,7 @@ impl Workspace {
         profile.transaction_entries.clear();
         profile.savepoint_counter = 0;
         profile.transaction_in_flight = None;
+        profile.tx_control_in_flight = false;
         profile.session.auto_after_end = None;
         profile.session.manual_after_begin = None;
         profile.session.production_begin_attempted = false;
@@ -2371,6 +2374,7 @@ impl Workspace {
         // is dropped, so nothing would ever clear what it marked, and every
         // other tab's transaction control would wait on it until a reconnect.
         profile.transaction_in_flight = None;
+        profile.tx_control_in_flight = false;
         let id = profile.id.clone();
         connection.set_database(profile.config.database_name().as_deref());
         let applying = connection.clone();
@@ -2855,6 +2859,7 @@ impl Workspace {
         profile.transaction_entries.clear();
         profile.savepoint_counter = 0;
         profile.transaction_in_flight = None;
+        profile.tx_control_in_flight = false;
         profile.session.auto_after_end = None;
         profile.session.manual_after_begin = None;
         profile.session.production_begin_attempted = false;

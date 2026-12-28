@@ -29421,14 +29421,19 @@ fn commit_from_a_bound_tab_ends_the_profiles_own_transaction(cx: &mut TestAppCon
         run_in_front(&workspace, cx, "BEGIN");
         assert_eq!(profile_flags(&workspace, cx), (true, false));
         new_query_here(&workspace, cx, Some("other"), None);
+        let before = buffer(&workspace, cx);
         cx.dispatch_action(crate::actions::CommitTransaction);
         settle(cx);
         assert_eq!(
-            front_binding(&workspace, cx),
-            None,
-            "the COMMIT went to a tab of the profile's own session"
+            front_binding(&workspace, cx).map(|binding| binding.database),
+            Some("other".to_string()),
+            "the background COMMIT does not switch away from the bound tab"
         );
-        assert_eq!(last_statement(&buffer(&workspace, cx)), "COMMIT");
+        assert_eq!(
+            buffer(&workspace, cx),
+            before,
+            "the background COMMIT does not write into the editor buffer"
+        );
         assert_eq!(
             profile_flags(&workspace, cx),
             (false, false),
@@ -43491,15 +43496,6 @@ fn transaction_state(
     })
 }
 
-/// The last statement of `text`, split on the terminator and trimmed.
-fn last_statement(text: &str) -> String {
-    text.split(';')
-        .map(str::trim)
-        .rfind(|statement| !statement.is_empty())
-        .unwrap_or_default()
-        .to_string()
-}
-
 /// Flips the auto-commit switch, as its chord does.
 fn toggle_auto_commit(cx: &mut VisualTestContext) {
     cx.dispatch_action(crate::actions::ToggleAutoCommit);
@@ -43680,12 +43676,18 @@ fn production_transaction_controls_run_without_writing_to_the_buffer(cx: &mut Te
         run_in_front(&workspace, cx, "INSERT INTO t VALUES (10)");
         run_in_front(&workspace, cx, "INSERT INTO t VALUES (20)");
         let after_runs = editor_text(cx);
+        let tab_count_before = workspace.read_with(cx, |workspace, _| {
+            workspace.profile().unwrap().session.queries.len()
+        });
         let count = workspace.read_with(cx, |workspace, _| {
             workspace.profile().unwrap().transaction_entries.len()
         });
-        assert!(count >= 2, "history tracks executed statements");
+        assert_eq!(
+            count, 2,
+            "history tracks the 2 user statements (no bare BEGIN)"
+        );
 
-        // Roll back to the first statement (index 0) and confirm editor is untouched.
+        // Undo from the first statement (index 0) and confirm editor & tabs are untouched.
         cx.update(|window, cx| {
             workspace.update(cx, |workspace, cx| {
                 workspace.rollback_to_transaction_entry(0, window, cx);
@@ -43697,16 +43699,35 @@ fn production_transaction_controls_run_without_writing_to_the_buffer(cx: &mut Te
             after_runs,
             "rollback to savepoint must not touch the editor buffer"
         );
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| {
+                workspace.profile().unwrap().session.queries.len()
+            }),
+            tab_count_before,
+            "background rollback must not open a new Query tab"
+        );
+        run_in_front(&workspace, cx, "SELECT count(*) FROM t");
+        assert_eq!(
+            answer(&workspace, cx).as_deref(),
+            Some("0"),
+            "undo from #1 rolled back both inserts"
+        );
 
-        // Commit and Roll back execute directly without writing into the editor buffer.
+        // Commit and Roll back execute directly without touching the editor or active results.
+        let before_tx_controls = editor_text(cx);
         cx.dispatch_action(crate::actions::CommitTransaction);
         settle(cx);
         let (auto_commit, open, _) = transaction_state(&workspace, cx);
         assert!(!auto_commit && open, "Production stays Manual after Commit");
         assert_eq!(
             editor_text(cx),
-            after_runs,
+            before_tx_controls,
             "Commit must not touch the editor buffer"
+        );
+        assert_eq!(
+            answer(&workspace, cx).as_deref(),
+            Some("0"),
+            "Commit must not clear the active Query tab's results"
         );
 
         cx.dispatch_action(crate::actions::RollbackTransaction);
@@ -43718,8 +43739,13 @@ fn production_transaction_controls_run_without_writing_to_the_buffer(cx: &mut Te
         );
         assert_eq!(
             editor_text(cx),
-            after_runs,
+            before_tx_controls,
             "Roll back must not touch the editor buffer"
+        );
+        assert_eq!(
+            answer(&workspace, cx).as_deref(),
+            Some("0"),
+            "Roll back must not clear the active Query tab's results"
         );
 
         quit(workspace, cx);
@@ -43846,12 +43872,13 @@ fn auto_from_manual_asks_to_commit_or_roll_back_and_lists_the_transactions_state
             ["BEGIN", "INSERT INTO t VALUES (7)"]
         );
 
+        let before_commit = buffer(&workspace, cx);
         click_selector(cx, "end-transaction-0");
         assert_eq!(front_dialog(&workspace, cx), None, "the answer closes it");
         assert_eq!(
-            last_statement(&buffer(&workspace, cx)),
-            "COMMIT",
-            "a bare COMMIT, with no BEGIN after it"
+            buffer(&workspace, cx),
+            before_commit,
+            "the background COMMIT does not write into the editor buffer"
         );
         let (auto_commit, open, _) = transaction_state(&workspace, cx);
         assert!(auto_commit && !open, "the switch reads Auto, nothing open");
@@ -43899,22 +43926,17 @@ fn manual_is_read_once_its_begin_is_sent_and_kept_once_it_lands(cx: &mut TestApp
                 workspace.toggle_auto_commit(&crate::actions::ToggleAutoCommit, window, cx)
             })
         });
-        // Sent and not yet answered: Manual, with the transaction marked open.
-        let (auto_commit, open, _) = transaction_state(&workspace, cx);
-        assert!(!auto_commit && open);
-        workspace.update(cx, |workspace, _| {
-            let profile = workspace.profile_mut().unwrap();
-            let tab = profile.session.active;
-            assert_eq!(profile.session.manual_after_begin, Some(tab));
+        // Sent and not yet answered: Manual, with the background BEGIN in flight.
+        workspace.read_with(cx, |workspace, _| {
+            let profile = workspace.profile().unwrap();
+            assert!(!profile.auto_commit);
+            assert!(profile.tx_control_in_flight);
         });
         settle(cx);
         let (auto_commit, open, _) = transaction_state(&workspace, cx);
         assert!(!auto_commit && open, "a BEGIN that landed keeps Manual");
         workspace.read_with(cx, |workspace, _| {
-            assert_eq!(
-                workspace.profile().unwrap().session.manual_after_begin,
-                None
-            );
+            assert!(!workspace.profile().unwrap().tx_control_in_flight);
         });
         quit(workspace, cx);
     });
@@ -43945,12 +43967,8 @@ fn a_failed_commit_sent_with_the_next_begin_keeps_the_transactions_record(cx: &m
 
         cx.dispatch_action(crate::actions::CommitTransaction);
         settle(cx);
-        query_tab(&workspace, cx, |tab, _, _| match &tab.query {
-            QueryState::Failed(error) => {
-                assert!(error.message.contains("FOREIGN KEY"), "{}", error.message)
-            }
-            _ => panic!("the COMMIT should fail"),
-        });
+        let notice = profile_notice(&workspace, cx).expect("the COMMIT failure is reported");
+        assert!(notice.contains("FOREIGN KEY"), "{notice}");
         let recorded = recorded_statements(&workspace, cx);
         assert_eq!(
             recorded[..2],
@@ -44731,12 +44749,10 @@ fn the_auto_prompt_leaves_auto_off_when_its_commit_is_not_sent(cx: &mut TestAppC
                 workspace.profile().unwrap().session.notice.as_deref(),
                 Some("The COMMIT was not sent, so auto-commit is still off.")
             );
-        });
-        query_tab(&workspace, cx, |tab, _, _| match &tab.query {
-            QueryState::Failed(error) => {
-                assert_eq!(error.message, "The connection is not open.")
-            }
-            _ => panic!("the run was refused"),
+            assert!(
+                !workspace.profile().unwrap().tx_control_in_flight,
+                "nothing started on the closed connection"
+            );
         });
         quit(workspace, cx);
     });
@@ -44784,12 +44800,13 @@ fn the_auto_prompt_rolls_back_or_cancels_and_cancelling_changes_nothing(cx: &mut
         unchanged(cx, "Enter on the opening ring");
 
         toggle_auto_commit(cx);
+        let before_rollback = buffer(&workspace, cx);
         click_selector(cx, "end-transaction-1");
         assert_eq!(front_dialog(&workspace, cx), None, "Roll back closes it");
         assert_eq!(
-            last_statement(&buffer(&workspace, cx)),
-            "ROLLBACK",
-            "a bare ROLLBACK, with no BEGIN after it"
+            buffer(&workspace, cx),
+            before_rollback,
+            "the background ROLLBACK does not write into the editor buffer"
         );
         let (auto_commit, open, _) = transaction_state(&workspace, cx);
         assert!(auto_commit && !open, "Roll back: Auto, nothing open");

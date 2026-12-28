@@ -41,10 +41,12 @@ require it, stop and raise it instead.
    whose writes must run behind their guard, and on one of an SQL engine whose
    apply is verified, which a copy in the buffer would run without; Import
    Rows shows every statement before any runs; Explain prefixes a copy, never
-   the buffer; transaction control (Toggle Auto-commit, Commit, Roll Back)
-   appends its `BEGIN`, `COMMIT` and `ROLLBACK` to the buffer and runs them
-   from there, which is why auto-commit is a switch over statements the user
-   can read rather than a `BEGIN` on the wire they cannot; Format Query
+   the buffer; transaction control (Toggle Auto-commit, Commit, Roll Back, and
+   `Production`'s savepoint undo) runs directly on the profile's own session
+   without writing SQL into the editor buffer or opening a query tab; each
+   statement still passes `sql::classify` / `sql::gate` and the connection-mode
+   check and is written to the query history (savepoint creation runs on the
+   session alongside the statement that earned it); Format Query
    rewrites on command only, at the token level (`sqlformat`, or
    `mql::format` on MongoDB), never an AST round-trip, which drops every
    comment the user wrote. Row mode is the one exception for grid writes: on a
@@ -55,12 +57,7 @@ require it, stop and raise it instead.
    act; it still passes `sql::is_generated_write_on` and the connection-mode
    check as it is sent, is written to the query history, and the last one is
    shown in the status line. Classic, the default, and Draft send nothing
-   unread. A `Production` connection (`ConnectionType::Production`) is the
-   one exception for transaction control: its `BEGIN`, `SAVEPOINT`, `COMMIT`,
-   `ROLLBACK` and `ROLLBACK TO SAVEPOINT` run directly without writing into
-   the editor buffer; each still passes `sql::classify` / `sql::gate` and the
-   connection-mode check (savepoint creation runs on the session alongside the
-   statement that earned it).
+   unread.
 
    It never writes `DROP` or `TRUNCATE` into a buffer or onto the wire. It
    writes `DELETE` only as the explicit deletion of one named row, by primary

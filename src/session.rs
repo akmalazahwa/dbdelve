@@ -206,6 +206,10 @@ pub(crate) struct Profile {
     /// profile's own session is running, until it lands: another tab's waits
     /// for it, so the server runs them in the order they were sent.
     pub(crate) transaction_in_flight: Option<Tab>,
+    /// Whether a background transaction control statement (`BEGIN`, `COMMIT`,
+    /// `ROLLBACK`, `ROLLBACK TO SAVEPOINT`) is currently running on the
+    /// profile's own session.
+    pub(crate) tx_control_in_flight: bool,
     /// The startup script the live connection ran at its connect, whose
     /// statements its driver replays on every later session: a script saved
     /// since applies only from the next connect.
@@ -606,13 +610,30 @@ impl Profile {
                         self.transaction_entries.clear();
                     } else {
                         self.transaction_statements = vec![rest.to_string()];
-                        self.transaction_entries = vec![entry(rest.to_string(), savepoint)];
+                        // Keep internal `BEGIN` out of the user-facing History list.
+                        let trimmed = rest.trim().trim_end_matches(';').trim();
+                        let is_bare_begin = trimmed.eq_ignore_ascii_case("BEGIN")
+                            || trimmed.eq_ignore_ascii_case("BEGIN TRANSACTION")
+                            || trimmed.eq_ignore_ascii_case("START TRANSACTION");
+                        self.transaction_entries = if is_bare_begin {
+                            Vec::new()
+                        } else {
+                            vec![entry(rest.to_string(), savepoint)]
+                        };
                     }
                 } else if !self.in_transaction || engine.begin_ends_open_transaction() {
                     self.savepoint_counter = 0;
                     self.session.tx_history_selected = None;
                     self.transaction_statements = vec![sql.to_string()];
-                    self.transaction_entries = vec![entry(sql.to_string(), savepoint)];
+                    let trimmed = sql.trim().trim_end_matches(';').trim();
+                    let is_bare_begin = trimmed.eq_ignore_ascii_case("BEGIN")
+                        || trimmed.eq_ignore_ascii_case("BEGIN TRANSACTION")
+                        || trimmed.eq_ignore_ascii_case("START TRANSACTION");
+                    self.transaction_entries = if is_bare_begin {
+                        Vec::new()
+                    } else {
+                        vec![entry(sql.to_string(), savepoint)]
+                    };
                 } else {
                     self.transaction_statements.push(sql.to_string());
                     self.transaction_entries
@@ -1031,6 +1052,9 @@ impl Profile {
     /// behind it may run after that pair, inside the transaction it opens,
     /// where the record, started again from the pair, would not list it.
     pub(crate) fn own_session_running(&self) -> bool {
+        if self.tx_control_in_flight {
+            return true;
+        }
         let session = &self.session;
         let tabs = (session.queries.iter().map(|tab| Tab::Query(tab.id)))
             .chain(session.objects.iter().map(|tab| Tab::Object(tab.id)));
