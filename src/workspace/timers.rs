@@ -17,7 +17,7 @@ use gpui::{App, Context};
 
 use super::{Workspace, profiles::unapplied_edits_of, spawn_blocking};
 use crate::db::DbError;
-use crate::session::{Profile, ProfileState, Tab};
+use crate::session::{Profile, ProfileState, Tab, TxIdleWarning};
 
 impl Workspace {
     /// Set the profile's keep-alive timer from its interval, replacing the one
@@ -254,6 +254,144 @@ impl Workspace {
         self.rebuild_connections(cx);
         cx.notify();
     }
+    /// Record activity on the profile's own open transaction and arm (or keep)
+    /// the one-shot idle-transaction rollback warning timer. Only called for
+    /// statements on the profile's own session, never for keep-alive pings,
+    /// catalog reads, or bound tabs.
+    pub(crate) fn mark_tx_activity(&mut self, id: &str, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        let Some(profile) = self.profiles.iter_mut().find(|profile| profile.id == id) else {
+            return;
+        };
+        profile.tx_last_activity = Some(now);
+        profile.tx_idle_warning = None;
+        self.arm_tx_idle(id, cx);
+    }
+
+    /// Arm the one-shot idle-transaction warning timer from `tx_last_activity`
+    /// plus the effective threshold.
+    pub(crate) fn arm_tx_idle(&mut self, id: &str, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        let default_minutes = self.settings.tx_idle_warn_minutes;
+        let Some(profile) = self.profiles.iter().find(|profile| profile.id == id) else {
+            return;
+        };
+        let wait = tx_idle_threshold(profile, default_minutes)
+            .filter(|_| profile.in_transaction && profile.has_uncommitted_entries())
+            .and_then(|threshold| {
+                profile
+                    .tx_last_activity
+                    .map(|last| (last + threshold).saturating_duration_since(now))
+            });
+        self.arm_tx_idle_after(id, wait, cx);
+    }
+
+    pub(crate) fn arm_tx_idle_after(
+        &mut self,
+        id: &str,
+        wait: Option<Duration>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.profiles.iter_mut().find(|profile| profile.id == id) else {
+            return;
+        };
+        let generation = profile.generation;
+        let wait = wait.filter(|_| matches!(profile.state, ProfileState::Connected(_)));
+        profile.tx_idle_task = wait.map(|wait| {
+            let id = id.to_string();
+            cx.spawn(async move |workspace, cx| {
+                cx.background_executor().timer(wait).await;
+                _ = workspace.update(cx, |workspace, cx| {
+                    workspace.tx_idle_due(&id, generation, cx)
+                });
+            })
+        });
+    }
+
+    /// The idle-transaction wait elapsed. Only fires while the connection is
+    /// still open, the transaction holds at least one uncommitted statement,
+    /// and no statement is currently running on the session.
+    pub(crate) fn tx_idle_due(&mut self, id: &str, generation: u64, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        let default_minutes = self.settings.tx_idle_warn_minutes;
+        let Some(index) = self
+            .profiles
+            .iter()
+            .position(|profile| profile.id == id && profile.generation == generation)
+        else {
+            return;
+        };
+        let profile = &self.profiles[index];
+        if !matches!(profile.state, ProfileState::Connected(_))
+            || !profile.in_transaction
+            || !profile.has_uncommitted_entries()
+        {
+            self.profiles[index].tx_idle_task = None;
+            self.profiles[index].tx_idle_warning = None;
+            return;
+        }
+        let Some(threshold) = tx_idle_threshold(profile, default_minutes) else {
+            self.profiles[index].tx_idle_task = None;
+            self.profiles[index].tx_idle_warning = None;
+            return;
+        };
+        let Some(last) = profile.tx_last_activity else {
+            self.profiles[index].tx_idle_task = None;
+            return;
+        };
+        let deadline = last + threshold;
+        if now < deadline {
+            self.arm_tx_idle_after(id, Some(deadline - now), cx);
+            return;
+        }
+        if profile.own_session_running() {
+            // A statement is actively running; wait a full threshold more.
+            self.arm_tx_idle_after(id, Some(threshold), cx);
+            return;
+        }
+        if profile
+            .tx_idle_warning
+            .as_ref()
+            .is_some_and(|warning| warning.dismissed)
+        {
+            self.profiles[index].tx_idle_task = None;
+            return;
+        }
+        self.profiles[index].tx_idle_task = None;
+        self.profiles[index].tx_idle_warning = Some(TxIdleWarning {
+            idle_since: last,
+            dismissed: false,
+        });
+        // Single OS attention ping (matches agent approval; zero animation).
+        let _ = self.window_handle.update(cx, |_, window, _| {
+            window.request_attention();
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_tx_idle_warning(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(profile) = self.profiles.iter_mut().find(|profile| profile.id == id) {
+            if let Some(warning) = &mut profile.tx_idle_warning {
+                warning.dismissed = true;
+            }
+            profile.tx_idle_task = None;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn snooze_tx_idle_warning(&mut self, id: &str, cx: &mut Context<Self>) {
+        let default_minutes = self.settings.tx_idle_warn_minutes;
+        let wait = self
+            .profiles
+            .iter_mut()
+            .find(|profile| profile.id == id)
+            .and_then(|profile| {
+                profile.tx_idle_warning = None;
+                tx_idle_threshold(profile, default_minutes)
+            });
+        self.arm_tx_idle_after(id, wait, cx);
+        cx.notify();
+    }
 }
 
 /// How long the profile may sit unused before it closes; `None` is never,
@@ -264,4 +402,17 @@ fn idle_timeout(profile: &Profile) -> Option<Duration> {
         .idle_timeout
         .filter(|_| !profile.config.lives_with_its_connection())
         .map(|minutes| Duration::from_secs(u64::from(minutes) * 60))
+}
+
+/// Effective idle-transaction warning threshold for `profile`.
+/// `profile.behaviour.tx_idle_warn` overrides the global setting; `0` turns it
+/// off explicitly.
+pub(crate) fn tx_idle_threshold(
+    profile: &Profile,
+    default_minutes: Option<u32>,
+) -> Option<Duration> {
+    let minutes = profile.behaviour.tx_idle_warn.or(default_minutes)?;
+    (1..=crate::session::MAX_IDLE_TIMEOUT)
+        .contains(&minutes)
+        .then(|| Duration::from_secs(u64::from(minutes) * 60))
 }

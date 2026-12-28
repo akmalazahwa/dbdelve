@@ -197,6 +197,7 @@ pub(crate) struct ConnectionForm {
     /// any other.
     pub(crate) keep_alive: Entity<InputState>,
     pub(crate) idle_timeout: Entity<InputState>,
+    pub(crate) tx_idle_warn: Entity<InputState>,
     /// Which connect-time loads run, read on save for every target as the
     /// statement timeout is.
     pub(crate) depth: Depth,
@@ -733,6 +734,8 @@ impl ConnectionForm {
         keep_alive.update(cx, |input, cx| input.set_text_align(TextAlign::Right, cx));
         let idle_timeout = cx.new(|cx| InputState::new(window, cx).placeholder("30"));
         idle_timeout.update(cx, |input, cx| input.set_text_align(TextAlign::Right, cx));
+        let tx_idle_warn = cx.new(|cx| InputState::new(window, cx).placeholder("default"));
+        tx_idle_warn.update(cx, |input, cx| input.set_text_align(TextAlign::Right, cx));
 
         let mut subscriptions = vec![cx.subscribe_in(
             &url,
@@ -804,6 +807,7 @@ impl ConnectionForm {
             &time_zone,
             &keep_alive,
             &idle_timeout,
+            &tx_idle_warn,
         ] {
             subscriptions.push(cx.subscribe(input, |workspace, _, event, cx| {
                 edited(workspace, event, cx)
@@ -930,6 +934,7 @@ impl ConnectionForm {
             statement_timeout,
             keep_alive,
             idle_timeout,
+            tx_idle_warn,
             depth: Depth::default(),
             startup_script,
             error: None,
@@ -993,6 +998,17 @@ impl ConnectionForm {
                 profile
                     .behaviour
                     .idle_timeout
+                    .map(|minutes| minutes.to_string())
+                    .unwrap_or_default(),
+                window,
+                cx,
+            );
+        });
+        form.tx_idle_warn.update(cx, |input, cx| {
+            input.set_value(
+                profile
+                    .behaviour
+                    .tx_idle_warn
                     .map(|minutes| minutes.to_string())
                     .unwrap_or_default(),
                 window,
@@ -1136,6 +1152,17 @@ impl ConnectionForm {
                 cx,
             );
         });
+        form.tx_idle_warn.update(cx, |input, cx| {
+            input.set_value(
+                profile
+                    .behaviour
+                    .tx_idle_warn
+                    .map(|minutes| minutes.to_string())
+                    .unwrap_or_default(),
+                window,
+                cx,
+            );
+        });
         form.mode = starting_mode(Some(profile.mode));
         form.connection_type = profile.connection_type;
         form.shortcuts = profile.shortcuts.duplicated();
@@ -1165,6 +1192,10 @@ impl ConnectionForm {
             {
                 true => None,
                 false => typed_idle_timeout(&self.idle_timeout.read(cx).value())?,
+            },
+            tx_idle_warn: match self.engine.begins_transaction().is_some() {
+                true => typed_tx_idle_warn(&self.tx_idle_warn.read(cx).value())?,
+                false => None,
             },
         })
     }
@@ -2313,6 +2344,21 @@ fn typed_idle_timeout(text: &str) -> Result<Option<u32>, String> {
         Ok(minutes) if minutes <= MAX_IDLE_TIMEOUT => Ok(Some(minutes)),
         _ => Err(format!(
             "Idle timeout must be a whole number of minutes, at most {MAX_IDLE_TIMEOUT}."
+        )),
+    }
+}
+
+/// Blank follows the app-wide setting; `0` turns the warning off for this
+/// connection; `1..=MAX_IDLE_TIMEOUT` overrides it.
+fn typed_tx_idle_warn(text: &str) -> Result<Option<u32>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    match text.parse::<u32>() {
+        Ok(minutes) if minutes <= MAX_IDLE_TIMEOUT => Ok(Some(minutes)),
+        _ => Err(format!(
+            "Idle transaction warning must be 0 (off) or a whole number of minutes, at most {MAX_IDLE_TIMEOUT}."
         )),
     }
 }

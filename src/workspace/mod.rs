@@ -153,6 +153,10 @@ pub(crate) struct Settings {
     pub(crate) show_counts: bool,
     /// Whether the results grid's headers show each column's type.
     pub(crate) show_column_types: bool,
+    /// Default whole minutes an open transaction with uncommitted statements
+    /// may sit idle before showing a rollback warning banner. `None` or
+    /// `Some(0)` disables the warning globally.
+    pub(crate) tx_idle_warn_minutes: Option<u32>,
     pub(crate) files_order: crate::explorer::FilesOrder,
     /// The CSV Options every CSV or TSV file export is written with.
     pub(crate) csv_export: Delimited,
@@ -207,6 +211,7 @@ impl Default for Settings {
             show_sizes: true,
             show_counts: true,
             show_column_types: true,
+            tx_idle_warn_minutes: Some(crate::session::DEFAULT_TX_IDLE_WARN_MINUTES),
             files_order: crate::explorer::FilesOrder::default(),
             csv_export: Delimited::default(),
             ai_features: false,
@@ -986,6 +991,13 @@ impl Workspace {
                     stored_settings.sidebar_show_counts.unwrap_or(true);
                 workspace.settings.show_column_types =
                     stored_settings.grid_show_types.unwrap_or(true);
+                workspace.settings.tx_idle_warn_minutes = match stored_settings.tx_idle_warn_minutes
+                {
+                    None => Some(crate::session::DEFAULT_TX_IDLE_WARN_MINUTES),
+                    Some(0) => None,
+                    Some(minutes) if minutes <= crate::session::MAX_IDLE_TIMEOUT => Some(minutes),
+                    Some(_) => Some(crate::session::DEFAULT_TX_IDLE_WARN_MINUTES),
+                };
                 cx.set_global(result_grid::ShowColumnTypes(
                     workspace.settings.show_column_types,
                 ));
@@ -1799,6 +1811,28 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(crate) fn set_tx_idle_warn_minutes(
+        &mut self,
+        minutes: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        let normalized = minutes.filter(|m| (1..=crate::session::MAX_IDLE_TIMEOUT).contains(m));
+        if self.settings.tx_idle_warn_minutes == normalized {
+            return;
+        }
+        self.settings.tx_idle_warn_minutes = normalized;
+        let ids: Vec<String> = self
+            .profiles
+            .iter()
+            .map(|profile| profile.id.clone())
+            .collect();
+        for id in ids {
+            self.arm_tx_idle(&id, cx);
+        }
+        self.remember_profiles(cx);
+        cx.notify();
+    }
+
     pub(crate) fn set_run_unreadable(&mut self, run: bool, cx: &mut Context<Self>) {
         if self.settings.run_unreadable == run {
             return;
@@ -2332,9 +2366,6 @@ impl Render for Workspace {
             self.welcome_entrance = None;
         } else {
             self.begin_welcome(cx);
-        }
-        if self.form.is_none() {
-            self.ensure_production_manual(window, cx);
         }
         if self.form.is_some() {
             return div()
@@ -3483,6 +3514,7 @@ impl Render for Workspace {
             )
             .children(self.render_cleanup_notice(t, cx))
             .children(self.render_queries_notice(t, cx))
+            .children(self.render_tx_idle_notice(t, cx))
             // Dialogs cover the database surface, leaving app-wide cleanup actions usable.
             .child(
                 div()

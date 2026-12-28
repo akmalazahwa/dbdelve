@@ -137,6 +137,7 @@ enum SettingId {
     QualifyCompletions,
     AliasCompletions,
     RunUnreadable,
+    TxIdleWarn,
     CheckForUpdates,
     /// This build's, with a check run now.
     Version,
@@ -300,6 +301,24 @@ fn setting_rows() -> Vec<SettingRow> {
                 "ask",
                 "prompt",
                 "run",
+            ],
+        ),
+        row(
+            SettingId::TxIdleWarn,
+            SettingsTab::General,
+            "Transactions",
+            "Idle transaction warning",
+            "Shows a rollback warning banner when an open transaction with \
+             uncommitted statements sits idle this long. Connections can \
+             override this value in their own settings.",
+            &[
+                "transaction",
+                "manual",
+                "commit",
+                "rollback",
+                "idle",
+                "warning",
+                "timeout",
             ],
         ),
         row(
@@ -1180,6 +1199,33 @@ fn render_control(
                 let run = !workspace.settings.run_unreadable;
                 workspace.set_run_unreadable(run, cx);
             }))
+            .into_any_element(),
+        SettingId::TxIdleWarn => segmented(t)
+            .children(
+                [
+                    (None, "Off"),
+                    (Some(1), "1m"),
+                    (Some(5), "5m"),
+                    (Some(15), "15m"),
+                    (Some(30), "30m"),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(index, (value, label))| {
+                    segmented_choice(
+                        ("tx-idle-warn", index),
+                        label,
+                        settings.tx_idle_warn_minutes == value,
+                        true,
+                        t,
+                    )
+                    .on_click(cx.listener(
+                        move |workspace, _: &ClickEvent, _, cx| {
+                            workspace.set_tx_idle_warn_minutes(value, cx);
+                        },
+                    ))
+                }),
+            )
             .into_any_element(),
         SettingId::ColorTitlebar => switch("color-titlebar", settings.color_titlebar, t)
             .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {

@@ -3857,6 +3857,14 @@ impl From<Verdict> for Reading {
 /// reading needs, so `/*!99999 EXPLAIN */ DELETE FROM t`, a read to a server
 /// that runs the comment and a delete to one that does not, is the delete.
 fn parsed(engine: Engine, sql: &str) -> Parsed {
+    if engine.spec().sql.parser_dialect == ParserDialect::MsSql
+        && is_sql_server_savepoint_command(engine, sql)
+    {
+        return Parsed {
+            session: true,
+            ..Parsed::counted(Verdict::READ, 1)
+        };
+    }
     let Some(dialect) = dialect(engine) else {
         return parsed_as_run(engine, sql);
     };
@@ -6329,6 +6337,183 @@ pub(crate) fn rolls_back_to_savepoint(engine: Engine, sql: &str) -> bool {
             )
         })
     })
+}
+
+/// Coarse classification of a statement executed inside an open transaction,
+/// used to filter and summarize uncommitted Transaction History entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StatementKind {
+    /// A bare `BEGIN` / `BEGIN TRANSACTION` / `START TRANSACTION` opener,
+    /// kept in the record for `render_end_transaction` but hidden from the
+    /// user-facing Transaction History list.
+    Bracket,
+    Read,
+    Write,
+    Ddl,
+    Savepoint,
+    Other,
+}
+
+impl StatementKind {
+    pub(crate) fn badge(self) -> &'static str {
+        match self {
+            Self::Bracket => "BEGIN",
+            Self::Read => "READ",
+            Self::Write => "WRITE",
+            Self::Ddl => "DDL",
+            Self::Savepoint => "SP",
+            Self::Other => "OTHER",
+        }
+    }
+
+    pub(crate) fn is_write_or_ddl(self) -> bool {
+        matches!(self, Self::Write | Self::Ddl)
+    }
+}
+
+/// Whether `sql` consists solely of a bare transaction opener (`BEGIN`,
+/// `BEGIN TRANSACTION`, `START TRANSACTION`), ignoring SQL comments and
+/// trailing semicolons.
+pub(crate) fn is_bare_begin(engine: Engine, sql: &str) -> bool {
+    let Some(dialect) = dialect(engine).filter(|_| !engine.spec().sql.stateless_requests) else {
+        return false;
+    };
+    SqlParser::parse_sql(dialect.as_ref(), sql).is_ok_and(|statements| {
+        matches!(
+            statements.as_slice(),
+            [Statement::StartTransaction {
+                has_end_keyword: false,
+                statements,
+                ..
+            }] if statements.is_empty()
+        )
+    })
+}
+
+/// Whether `sql` is a lone SQL Server `SAVE TRAN[SACTION] <name>` or
+/// `ROLLBACK TRAN[SACTION] <name>` statement (ignoring SQL comments and an
+/// optional trailing semicolon). `sqlparser` 0.63 cannot parse `SAVE
+/// TRANSACTION`, so we match its strict 3-token shape with the tokenizer.
+fn is_sql_server_savepoint_command(engine: Engine, sql: &str) -> bool {
+    let Some(dialect) = dialect(engine) else {
+        return false;
+    };
+    let Ok(tokens) = Tokenizer::new(dialect.as_ref(), sql).tokenize() else {
+        return false;
+    };
+    let words: Vec<&Token> = tokens
+        .iter()
+        .filter(|token| !matches!(token, Token::Whitespace(_)))
+        .collect();
+    let trimmed = match words.as_slice() {
+        [first, second, third, Token::SemiColon] => [first, second, third],
+        [first, second, third] => [first, second, third],
+        _ => return false,
+    };
+    let [Token::Word(verb), Token::Word(tran), Token::Word(name)] = trimmed else {
+        return false;
+    };
+    let is_verb = verb.quote_style.is_none()
+        && (verb.value.eq_ignore_ascii_case("SAVE") || verb.value.eq_ignore_ascii_case("ROLLBACK"));
+    let is_tran = tran.quote_style.is_none()
+        && (tran.value.eq_ignore_ascii_case("TRAN")
+            || tran.value.eq_ignore_ascii_case("TRANSACTION"));
+    let is_name =
+        name.quote_style.is_none() && name.keyword == Keyword::NoKeyword && !name.value.is_empty();
+    is_verb && is_tran && is_name
+}
+
+/// Whether `sql` consists solely of savepoint control statements (`SAVEPOINT`,
+/// `RELEASE SAVEPOINT`, `ROLLBACK TO SAVEPOINT`, `SAVE TRANSACTION`,
+/// `ROLLBACK TRANSACTION <name>`), ignoring comments.
+pub(crate) fn is_savepoint_command(engine: Engine, sql: &str) -> bool {
+    if engine.spec().sql.parser_dialect == ParserDialect::MsSql
+        && is_sql_server_savepoint_command(engine, sql)
+    {
+        return true;
+    }
+    let Some(dialect) = dialect(engine).filter(|_| !engine.spec().sql.stateless_requests) else {
+        return false;
+    };
+    SqlParser::parse_sql(dialect.as_ref(), sql).is_ok_and(|statements| {
+        !statements.is_empty()
+            && statements.iter().all(|statement| {
+                matches!(
+                    statement,
+                    Statement::Savepoint { .. }
+                        | Statement::ReleaseSavepoint { .. }
+                        | Statement::Rollback {
+                            savepoint: Some(_),
+                            ..
+                        }
+                )
+            })
+    })
+}
+
+/// Classify a statement run inside an open transaction for Transaction History.
+pub(crate) fn statement_kind(engine: Engine, sql: &str) -> StatementKind {
+    if is_bare_begin(engine, sql) {
+        return StatementKind::Bracket;
+    }
+    if is_savepoint_command(engine, sql) {
+        return StatementKind::Savepoint;
+    }
+    if plain_read(engine, sql) {
+        return StatementKind::Read;
+    }
+    if let Some(dialect) = dialect(engine).filter(|_| !engine.spec().sql.stateless_requests)
+        && let Ok(statements) = SqlParser::parse_sql(dialect.as_ref(), sql)
+        && !statements.is_empty()
+        && statements.iter().any(|statement| {
+            matches!(
+                statement,
+                Statement::CreateTable(_)
+                    | Statement::CreateView { .. }
+                    | Statement::CreateIndex(_)
+                    | Statement::CreateSchema { .. }
+                    | Statement::CreateDatabase { .. }
+                    | Statement::CreateFunction(_)
+                    | Statement::CreateProcedure { .. }
+                    | Statement::CreateTrigger(_)
+                    | Statement::CreateType { .. }
+                    | Statement::CreateSequence { .. }
+                    | Statement::CreateStage { .. }
+                    | Statement::CreateRole { .. }
+                    | Statement::AlterTable { .. }
+                    | Statement::AlterIndex { .. }
+                    | Statement::AlterView { .. }
+                    | Statement::AlterSchema(_)
+                    | Statement::AlterRole { .. }
+                    | Statement::Drop { .. }
+                    | Statement::Truncate { .. }
+                    | Statement::RenameTable(_)
+            )
+        })
+    {
+        return StatementKind::Ddl;
+    }
+    let verdict = classify(engine, sql);
+    if verdict
+        .destructive
+        .iter()
+        .any(|kind| matches!(kind, Destructive::Drop | Destructive::Truncate))
+    {
+        return StatementKind::Ddl;
+    }
+    if verdict.destructive.contains(&Destructive::UnfilteredDelete) {
+        return StatementKind::Write;
+    }
+    if verdict.mode == Mode::Full && !verdict.destructive.contains(&Destructive::Unreadable) {
+        return StatementKind::Ddl;
+    }
+    if verdict.mode == Mode::ReadWrite {
+        return StatementKind::Write;
+    }
+    if verdict.mode == Mode::ReadOnly && !verdict.destructive.contains(&Destructive::Unreadable) {
+        return StatementKind::Read;
+    }
+    StatementKind::Other
 }
 
 /// What `sql` runs after the last statement that ends a transaction: all of
@@ -15986,5 +16171,84 @@ mod tests {
                 "{engine:?}"
             );
         }
+    }
+
+    #[test]
+    fn tx_statement_helpers_handle_comments_and_savepoints() {
+        assert!(is_bare_begin(Engine::Postgres, "BEGIN"));
+        assert!(is_bare_begin(Engine::Postgres, "-- opener\nBEGIN;"));
+        assert!(is_bare_begin(Engine::SqlServer, "BEGIN TRANSACTION;"));
+        assert!(is_bare_begin(Engine::MySql, "START TRANSACTION"));
+        assert!(!is_bare_begin(
+            Engine::Postgres,
+            "BEGIN; INSERT INTO t VALUES (1);"
+        ));
+
+        assert!(is_savepoint_command(
+            Engine::Postgres,
+            "-- comment\nSAVEPOINT _dbdelve_sp_1"
+        ));
+        assert!(is_savepoint_command(
+            Engine::Postgres,
+            "/* block */ RELEASE SAVEPOINT _dbdelve_sp_1"
+        ));
+        assert!(is_savepoint_command(
+            Engine::Postgres,
+            "ROLLBACK TO SAVEPOINT _dbdelve_sp_1"
+        ));
+        assert!(!is_savepoint_command(
+            Engine::Postgres,
+            "SAVEPOINT s; INSERT INTO t VALUES (1);"
+        ));
+
+        assert_eq!(
+            statement_kind(Engine::Postgres, "BEGIN;"),
+            StatementKind::Bracket
+        );
+        assert_eq!(
+            statement_kind(Engine::Postgres, "SELECT 1"),
+            StatementKind::Read
+        );
+        assert_eq!(
+            statement_kind(Engine::Postgres, "INSERT INTO t VALUES (1)"),
+            StatementKind::Write
+        );
+        assert_eq!(
+            statement_kind(Engine::Postgres, "UPDATE t SET a = 1"),
+            StatementKind::Write
+        );
+        assert_eq!(
+            statement_kind(Engine::Postgres, "DELETE FROM t WHERE id = 1"),
+            StatementKind::Write
+        );
+        assert_eq!(
+            statement_kind(Engine::Postgres, "CREATE TABLE t (id INT)"),
+            StatementKind::Ddl
+        );
+        assert_eq!(
+            statement_kind(Engine::Postgres, "SAVEPOINT sp_1"),
+            StatementKind::Savepoint
+        );
+
+        let sp = classify(Engine::SqlServer, "SAVE TRANSACTION _dbdelve_sp_1");
+        assert_eq!(
+            sp.mode,
+            Mode::ReadOnly,
+            "SQL Server SAVE TRANSACTION must not require write/full: {sp:?}"
+        );
+        let rb = classify(Engine::SqlServer, "ROLLBACK TRANSACTION _dbdelve_sp_1");
+        assert_eq!(
+            rb.mode,
+            Mode::ReadOnly,
+            "SQL Server ROLLBACK TRANSACTION must not require write/full: {rb:?}"
+        );
+        assert!(is_savepoint_command(
+            Engine::SqlServer,
+            "SAVE TRANSACTION _dbdelve_sp_1"
+        ));
+        assert!(is_savepoint_command(
+            Engine::SqlServer,
+            "ROLLBACK TRANSACTION _dbdelve_sp_1"
+        ));
     }
 }

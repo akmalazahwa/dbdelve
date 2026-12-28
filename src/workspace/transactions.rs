@@ -7,11 +7,13 @@
 //! `sql::classify` / `gate_run` and is written to the query history.
 
 use super::*;
-use crate::session::AutoCommitPrompt;
+use crate::session::{AutoCommitPrompt, TxHistoryFilter, TxHistoryOrder};
 
 #[derive(Clone, Copy)]
 enum TxControl {
-    Begin,
+    Begin {
+        preserve_notice: bool,
+    },
     End {
         lone: bool,
         reopens: bool,
@@ -20,7 +22,7 @@ enum TxControl {
         notice: &'static str,
     },
     RollbackToSavepoint {
-        index: usize,
+        entry_id: u64,
     },
 }
 
@@ -158,7 +160,14 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let sent = self.run_tx_background(begin.to_string(), TxControl::Begin, cx);
+        let sent = self.run_tx_background_on(
+            None,
+            begin.to_string(),
+            TxControl::Begin {
+                preserve_notice: false,
+            },
+            cx,
+        );
         if !sent {
             self.note(
                 format!("The {begin} was not sent, so auto-commit is still on."),
@@ -167,6 +176,15 @@ impl Workspace {
             return;
         }
         cx.notify();
+    }
+
+    /// Retry starting Manual mode on a Production connection whose previous
+    /// `BEGIN` failed.
+    pub(crate) fn retry_production_manual(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(profile) = self.profile_mut() {
+            profile.session.production_begin_attempted = false;
+        }
+        self.toggle_auto_commit(&ToggleAutoCommit, window, cx);
     }
 
     pub(crate) fn commit_transaction(
@@ -188,23 +206,54 @@ impl Workspace {
     }
 
     /// Automatically open Manual commit mode on a connected Production profile
-    /// whose engine supports cross-statement transactions.
-    pub(crate) fn ensure_production_manual(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let should_begin = self.profile().is_some_and(|profile| {
-            profile.connection_type.is_production()
-                && profile.auto_commit
-                && !profile.in_transaction
-                && !profile.session.production_begin_attempted
-                && profile.connection().is_some()
-                && profile.config.engine().begins_transaction().is_some()
-        });
-        if !should_begin {
+    /// whose engine supports cross-statement transactions. Called only from
+    /// explicit lifecycle events (connect landing, activate, connection type
+    /// change, manual end landing), never from `render()`.
+    #[cfg(test)]
+    pub(crate) fn ensure_production_manual(
+        &mut self,
+        preserve_notice: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.profile().map(|profile| profile.id.clone()) else {
             return;
-        }
-        if let Some(profile) = self.profile_mut() {
+        };
+        self.ensure_production_manual_for(&id, preserve_notice, cx);
+    }
+
+    pub(crate) fn ensure_production_manual_for(
+        &mut self,
+        id: &str,
+        preserve_notice: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let begin = self
+            .profiles
+            .iter()
+            .find(|profile| profile.id == id)
+            .and_then(|profile| {
+                (profile.connection_type.is_production()
+                    && profile.auto_commit
+                    && !profile.in_transaction
+                    && !profile.tx_control_in_flight
+                    && !profile.own_session_running()
+                    && !profile.session.production_begin_attempted
+                    && profile.connection().is_some())
+                .then(|| profile.config.engine().begins_transaction())
+                .flatten()
+            });
+        let Some(begin) = begin else {
+            return;
+        };
+        if let Some(profile) = self.profiles.iter_mut().find(|profile| profile.id == id) {
             profile.session.production_begin_attempted = true;
         }
-        self.toggle_auto_commit(&ToggleAutoCommit, window, cx);
+        self.run_tx_background_on(
+            Some(id),
+            begin.to_string(),
+            TxControl::Begin { preserve_notice },
+            cx,
+        );
     }
 
     pub(crate) fn toggle_tx_history(&mut self, cx: &mut Context<Self>) {
@@ -212,53 +261,156 @@ impl Workspace {
             profile.session.tx_history_open = !profile.session.tx_history_open;
             if !profile.session.tx_history_open {
                 profile.session.tx_history_selected = None;
+                profile.session.tx_history_error = None;
             }
         }
         cx.notify();
     }
 
-    pub(crate) fn select_tx_history_entry(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(profile) = self.profile_mut() {
-            profile.session.tx_history_selected =
-                (profile.session.tx_history_selected != Some(index)).then_some(index);
+    pub(crate) fn close_tx_history(&mut self, cx: &mut Context<Self>) -> bool {
+        let open = self.profile_mut().is_some_and(|profile| {
+            let was_open = profile.session.tx_history_open;
+            profile.session.tx_history_open = false;
+            profile.session.tx_history_selected = None;
+            profile.session.tx_history_error = None;
+            was_open
+        });
+        if open {
+            self.refocus_front();
+            cx.notify();
+        }
+        open
+    }
+
+    pub(crate) fn open_tx_history_for(&mut self, profile_id: &str, cx: &mut Context<Self>) {
+        let Some(index) = self
+            .profiles
+            .iter()
+            .position(|profile| profile.id == profile_id)
+        else {
+            return;
+        };
+        if self.active != Some(index) {
+            self.activate(index, cx);
+        }
+        if let Some(profile) = self.profiles.get_mut(index)
+            && profile.in_transaction
+        {
+            profile.session.tx_history_open = true;
+            profile.session.tx_history_error = None;
         }
         cx.notify();
     }
 
+    pub(crate) fn select_tx_history_entry(&mut self, entry_id: u64, cx: &mut Context<Self>) {
+        if let Some(profile) = self.profile_mut() {
+            profile.session.tx_history_selected =
+                (profile.session.tx_history_selected != Some(entry_id)).then_some(entry_id);
+            profile.session.tx_history_error = None;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_tx_history_filter(
+        &mut self,
+        filter: TxHistoryFilter,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(profile) = self.profile_mut() {
+            profile.session.tx_history_filter = filter;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_tx_history_order(&mut self, order: TxHistoryOrder, cx: &mut Context<Self>) {
+        if let Some(profile) = self.profile_mut() {
+            profile.session.tx_history_order = order;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn copy_selected_tx_sql(&mut self, cx: &mut Context<Self>) {
+        let sql = self.profile().and_then(|profile| {
+            let id = profile.session.tx_history_selected?;
+            profile
+                .transaction_entries
+                .iter()
+                .find(|entry| entry.id == id)
+                .map(|entry| entry.sql.clone())
+        });
+        if let Some(sql) = sql {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(sql));
+            self.note("Copied statement to clipboard.".into(), cx);
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn rollback_to_transaction_entry(
         &mut self,
         index: usize,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((engine, sp_name)) = self.profile().and_then(|profile| {
-            let entry = profile.transaction_entries.get(index)?;
-            let sp = entry.savepoint.clone()?;
-            Some((profile.config.engine(), sp))
-        }) else {
+        let entry_id = self.profile().and_then(|profile| {
+            profile
+                .visible_transaction_entries()
+                .nth(index)
+                .map(|(_, entry)| entry.id)
+        });
+        let Some(entry_id) = entry_id else {
             self.note(
                 "No savepoint is available for the selected statement.".into(),
                 cx,
             );
             return;
         };
+        self.rollback_to_transaction_entry_id(entry_id, cx);
+    }
+
+    pub(crate) fn rollback_to_transaction_entry_id(
+        &mut self,
+        entry_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((engine, sp_name)) = self.profile().and_then(|profile| {
+            let entry = profile
+                .transaction_entries
+                .iter()
+                .find(|entry| entry.id == entry_id)?;
+            let sp = entry.savepoint.clone()?;
+            Some((profile.config.engine(), sp))
+        }) else {
+            let message = "No savepoint is available for the selected statement.".to_string();
+            if let Some(profile) = self.profile_mut() {
+                profile.session.tx_history_error = Some(message.clone());
+            }
+            self.note(message, cx);
+            return;
+        };
         let Some(rollback_sql) = engine.rollback_to_savepoint_sql(&sp_name) else {
-            self.note(
-                format!("{} does not support savepoints.", engine.label()),
-                cx,
-            );
+            let message = format!("{} does not support savepoints.", engine.label());
+            if let Some(profile) = self.profile_mut() {
+                profile.session.tx_history_error = Some(message.clone());
+            }
+            self.note(message, cx);
             return;
         };
         if let Some(profile) = self.profile_mut() {
-            profile.session.tx_history_open = false;
-            profile.session.tx_history_selected = None;
+            profile.session.tx_history_error = None;
         }
-        self.run_tx_background(rollback_sql, TxControl::RollbackToSavepoint { index }, cx);
+        // Keep the dialog open while the rollback runs so a failure keeps the
+        // user in Transaction History with the exact error visible.
+        self.run_tx_background_on(
+            None,
+            rollback_sql,
+            TxControl::RollbackToSavepoint { entry_id },
+            cx,
+        );
         cx.notify();
     }
 
-    /// Close the open transaction, and open the next one where the user has
-    /// asked not to autocommit.
+    /// Close the open transaction on the front profile, and open the next one
+    /// where the user has asked not to autocommit.
     ///
     /// Both go out as one submission so the session is never briefly
     /// autocommitting between them: a statement run in that gap would commit
@@ -271,24 +423,39 @@ impl Workspace {
         auto_after: bool,
         cx: &mut Context<Self>,
     ) -> Option<bool> {
-        let (open, auto_commit, engine) = self.profile().map(|profile| {
-            (
-                profile.in_transaction,
-                profile.auto_commit,
-                profile.config.engine(),
-            )
-        })?;
+        let id = self.profile()?.id.clone();
+        self.end_transaction_on(&id, verb, reopen, auto_after, cx)
+    }
+
+    fn end_transaction_on(
+        &mut self,
+        id: &str,
+        verb: &str,
+        reopen: bool,
+        auto_after: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<bool> {
+        let (open, auto_commit, engine, failed, busy_session) = self
+            .profiles
+            .iter()
+            .find(|profile| profile.id == id)
+            .map(|profile| {
+                (
+                    profile.in_transaction,
+                    profile.auto_commit,
+                    profile.config.engine(),
+                    profile.transaction_failed(),
+                    profile.own_session_running(),
+                )
+            })?;
         if !open {
-            self.note("No transaction is open on this connection.".into(), cx);
+            self.note_on(id, "No transaction is open on this connection.".into(), cx);
             return None;
         }
         // The server would roll it back and answer as if it had committed.
-        if verb == "COMMIT"
-            && self
-                .profile()
-                .is_some_and(crate::session::Profile::transaction_failed)
-        {
-            self.note(
+        if verb == "COMMIT" && failed {
+            self.note_on(
+                id,
                 "A statement failed inside the transaction, so it can only be rolled back.".into(),
                 cx,
             );
@@ -297,11 +464,11 @@ impl Workspace {
         let begin = (reopen && !auto_commit)
             .then(|| engine.begins_transaction())
             .flatten();
-        // A statement still out on the session may run after the pair, in
-        // the transaction it opens: the pair waits for it, so the record of
-        // that transaction is what ran in it.
-        if begin.is_some() && self.profile().is_some_and(Profile::own_session_running) {
-            self.note(
+        // Never race with any running statement on the session — whether the
+        // end reopens a transaction or closes it for Auto.
+        if busy_session {
+            self.note_on(
+                id,
                 format!(
                     "A statement is still running on this connection, so the {verb} was not \
                      sent. Wait for it to finish, or cancel it, then try again."
@@ -311,8 +478,10 @@ impl Workspace {
             return Some(false);
         }
         let since = self
-            .profile()
-            .map_or(0, |profile| profile.transaction_statements.len());
+            .profiles
+            .iter()
+            .find(|profile| profile.id == id)
+            .map_or(0, |profile| profile.transaction_entries.len());
         let statement = match begin {
             Some(begin) => format!("{verb};\n\n{begin};"),
             None => verb.to_string(),
@@ -323,7 +492,8 @@ impl Workspace {
         } else {
             "Rolled back."
         };
-        Some(self.run_tx_background(
+        Some(self.run_tx_background_on(
+            Some(id),
             statement,
             TxControl::End {
                 lone,
@@ -336,6 +506,23 @@ impl Workspace {
         ))
     }
 
+    /// Trigger a direct `ROLLBACK` on `profile_id` from the idle transaction
+    /// warning banner, without switching tabs or modifying any buffer.
+    pub(crate) fn rollback_idle_profile(&mut self, profile_id: &str, cx: &mut Context<Self>) {
+        self.end_transaction_on(profile_id, "ROLLBACK", true, false, cx);
+    }
+
+    pub(crate) fn commit_idle_profile(&mut self, profile_id: &str, cx: &mut Context<Self>) {
+        self.end_transaction_on(profile_id, "COMMIT", true, false, cx);
+    }
+
+    fn note_on(&mut self, id: &str, message: String, cx: &mut Context<Self>) {
+        if let Some(profile) = self.profiles.iter_mut().find(|profile| profile.id == id) {
+            profile.session.notice = Some(message);
+        }
+        cx.notify();
+    }
+
     /// The Auto dialog's answer: end the open transaction with a plain
     /// `verb` (`COMMIT` or `ROLLBACK`) that opens no next one, then read Auto.
     pub(crate) fn end_transaction_for_auto(
@@ -344,21 +531,37 @@ impl Workspace {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let asked = self
-            .profile_mut()
-            .and_then(|profile| profile.session.auto_commit_prompt.take())
-            .is_some();
-        if !asked {
+        let has_prompt = self
+            .profile()
+            .is_some_and(|profile| profile.session.auto_commit_prompt.is_some());
+        if !has_prompt {
             return;
         }
-        let Some(sent) = self.end_transaction(verb, false, true, cx) else {
-            return;
-        };
-        if !sent {
-            self.note(
-                format!("The {verb} was not sent, so auto-commit is still off."),
-                cx,
-            );
+        match self.end_transaction(verb, false, true, cx) {
+            Some(true) => {
+                if let Some(profile) = self.profile_mut() {
+                    profile.session.auto_commit_prompt = None;
+                }
+            }
+            Some(false) | None => {
+                let open = self.profile().is_some_and(|profile| profile.in_transaction);
+                if !open {
+                    if let Some(profile) = self.profile_mut() {
+                        profile.session.auto_commit_prompt = None;
+                    }
+                } else if let Some(profile) = self.profile_mut() {
+                    profile.session.notice = Some(match profile.session.notice.take() {
+                        Some(existing) => {
+                            format!(
+                                "{existing} The {verb} was not sent, so auto-commit is still off."
+                            )
+                        }
+                        None => {
+                            format!("The {verb} was not sent, so auto-commit is still off.")
+                        }
+                    });
+                }
+            }
         }
         cx.notify();
     }
@@ -443,41 +646,65 @@ impl Workspace {
         asked
     }
 
-    /// Run a transaction control statement directly in the background on the
-    /// profile's own connection without editing any SQL buffer, opening a
-    /// Query tab, or touching the active tab's query state/results.
-    fn run_tx_background(&mut self, sql: String, kind: TxControl, cx: &mut Context<Self>) -> bool {
-        let Some((id, generation, engine, connection, active_tab)) =
-            self.profile().and_then(|profile| {
-                Some((
-                    profile.id.clone(),
-                    profile.generation,
-                    profile.config.engine(),
-                    profile.connection()?.clone(),
-                    profile.session.active,
-                ))
-            })
-        else {
+    /// Run a transaction control statement directly in the background on
+    /// `target_id` (or the front profile when `None`) without editing any SQL
+    /// buffer, opening a Query tab, or touching the active tab's results.
+    fn run_tx_background_on(
+        &mut self,
+        target_id: Option<&str>,
+        sql: String,
+        kind: TxControl,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((id, generation, engine, connection, active_tab)) = (match target_id {
+            Some(target) => self.profiles.iter().find(|profile| profile.id == target),
+            None => self.profile(),
+        })
+        .and_then(|profile| {
+            Some((
+                profile.id.clone(),
+                profile.generation,
+                profile.config.engine(),
+                profile.connection()?.clone(),
+                profile.session.active,
+            ))
+        }) else {
             self.note("The connection is not open.".into(), cx);
             return false;
         };
-        if self
-            .profile()
-            .is_some_and(|profile| profile.tx_control_in_flight)
-        {
-            self.note(
+        let (tx_busy, session_busy) = self
+            .issued_to(&id, generation)
+            .map_or((false, false), |profile| {
+                (profile.tx_control_in_flight, profile.own_session_running())
+            });
+        if tx_busy {
+            self.note_on(
+                &id,
                 "A transaction control statement is already running.".into(),
                 cx,
             );
             return false;
         }
+        if session_busy {
+            self.note_on(
+                &id,
+                "A statement is still running on this connection. Wait for it to finish, \
+                 or cancel it, then try again."
+                    .into(),
+                cx,
+            );
+            return false;
+        }
         let verdict = sql::classify(engine, &sql);
-        if self
-            .profile()
+        let blocked = self
+            .profiles
+            .iter()
+            .find(|profile| profile.id == id && profile.generation == generation)
             .and_then(|profile| self.gate_run(profile, active_tab, &verdict, false))
-            .is_some()
-        {
-            self.note(
+            .is_some();
+        if blocked {
+            self.note_on(
+                &id,
                 "Transaction control was blocked by the connection's access mode.".into(),
                 cx,
             );
@@ -492,7 +719,7 @@ impl Workspace {
         self.mark_activity(&id, cx);
         if let Some(profile) = self.issued_to(&id, generation) {
             profile.tx_control_in_flight = true;
-            if matches!(kind, TxControl::Begin) {
+            if matches!(kind, TxControl::Begin { .. }) {
                 profile.auto_commit = false;
             }
         }
@@ -513,6 +740,8 @@ impl Workspace {
             let (result, lost) = job.await;
             _ = workspace.update(cx, |workspace, cx| {
                 let mut lost_conn = false;
+                let mut finished_history = None;
+                let mut rearm_tx_idle = false;
                 if let Some(profile) = workspace.issued_to(&id, generation) {
                     profile.tx_control_in_flight = false;
                     if let Some(entry) = &history_entry {
@@ -521,6 +750,7 @@ impl Workspace {
                             Err(err) => entry.failed(err, started.elapsed(), false),
                         };
                         let _ = store::append_history(&profile.id, &finished);
+                        finished_history = Some(finished);
                     }
                     if lost {
                         lost_conn = true;
@@ -532,27 +762,28 @@ impl Workspace {
                     }
                     let error = result.as_ref().err();
                     match kind {
-                        TxControl::Begin => match error {
+                        TxControl::Begin { preserve_notice } => match error {
                             None => {
                                 profile.record_sent(&sql, Some(true));
                                 profile.transaction_aborted = false;
                                 profile.in_transaction = true;
                                 profile.auto_commit = false;
-                                profile.session.notice =
-                                    Some("Transaction started (Manual).".into());
+                                profile.tx_idle_warning = None;
+                                if !preserve_notice {
+                                    profile.session.notice =
+                                        Some("Transaction started (Manual).".into());
+                                }
                             }
                             Some(err) => {
-                                if !profile.connection_type.is_production()
-                                    || crate::db::sent_nothing(err)
-                                {
+                                if sent_at.is_some_and(|at| !profile.superseded(at)) {
+                                    profile.reset_transaction_state();
+                                    // Never show Manual as active while the
+                                    // server is still autocommitting.
                                     profile.auto_commit = true;
                                 }
-                                if sent_at.is_some_and(|at| !profile.superseded(at)) {
-                                    profile.in_transaction = false;
-                                    profile.transaction_statements.clear();
-                                    profile.transaction_entries.clear();
+                                if !preserve_notice || profile.session.notice.is_none() {
+                                    profile.session.notice = Some(err.message.clone());
                                 }
-                                profile.session.notice = Some(err.message.clone());
                             }
                         },
                         TxControl::End {
@@ -574,10 +805,17 @@ impl Workspace {
                             if auto_after && error.is_none() && !outlived_end {
                                 profile.auto_commit = true;
                             }
+                            if reopens && error.is_none() && profile.has_uncommitted_entries() {
+                                rearm_tx_idle = true;
+                            }
                             if left_manual && profile.connection_type.is_production() {
                                 profile.session.production_begin_attempted = false;
                             }
                             profile.session.notice = Some(match (error, commit_rolled_back) {
+                                (Some(err), _) if left_manual => format!(
+                                    "{} The transaction ended, so auto-commit is on again.",
+                                    err.message
+                                ),
                                 (Some(err), _) => err.message.clone(),
                                 (None, true) => {
                                     "The transaction had failed, so the server rolled it back."
@@ -586,27 +824,34 @@ impl Workspace {
                                 (None, false) => notice.into(),
                             });
                         }
-                        TxControl::RollbackToSavepoint { index } => match error {
+                        TxControl::RollbackToSavepoint { entry_id } => match error {
                             None => {
-                                let offset = profile
-                                    .transaction_statements
-                                    .len()
-                                    .saturating_sub(profile.transaction_entries.len());
-                                profile.transaction_entries.truncate(index);
-                                profile
-                                    .transaction_statements
-                                    .truncate(index.saturating_add(offset));
+                                let label = profile.truncate_from_tx_entry(entry_id).map_or_else(
+                                    || "Undid selected statement.".to_string(),
+                                    |number| format!("Undid from #{number}."),
+                                );
                                 if engine.failure_aborts_transaction() {
                                     profile.transaction_aborted = false;
                                 }
-                                profile.session.notice =
-                                    Some(format!("Undid from #{}.", index + 1));
+                                profile.tx_idle_warning = None;
+                                profile.session.tx_history_open = false;
+                                profile.session.notice = Some(label);
+                                rearm_tx_idle = profile.has_uncommitted_entries();
                             }
                             Some(err) => {
+                                // Keep the dialog open so the user sees the
+                                // failure right next to the statement list.
+                                profile.session.tx_history_error = Some(err.message.clone());
                                 profile.session.notice = Some(err.message.clone());
                             }
                         },
                     }
+                }
+                if let Some(finished) = finished_history {
+                    workspace.remember_run(&id, finished);
+                }
+                if rearm_tx_idle {
+                    workspace.mark_tx_activity(&id, cx);
                 }
                 if lost_conn {
                     workspace.refresh_explorer(&id, cx);

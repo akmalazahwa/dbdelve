@@ -1452,6 +1452,22 @@ impl Workspace {
             )
             .into_any_element(),
         );
+        if form.engine.begins_transaction().is_some() {
+            behaviour.push(
+                ui::option_row(
+                    "Idle tx warning",
+                    Some(
+                        "Shows a rollback warning banner when an open transaction with \
+                         uncommitted statements sits idle this long. Blank follows the \
+                         global setting; 0 turns it off for this connection."
+                            .into(),
+                    ),
+                    number_field(&form.tx_idle_warn, "min", t),
+                    t,
+                )
+                .into_any_element(),
+            );
+        }
         // Every target's connect runs the loads this chooses among.
         let depths = Depth::ALL.into_iter().enumerate().map(|(index, depth)| {
             ui::segmented_choice(
@@ -2844,6 +2860,9 @@ impl Workspace {
                 true => 2,
                 false => 3,
             },
+            // Has its own search field and interactive list; Escape closes it
+            // and Enter/Tab operate directly on its focused control.
+            Some("tx-history") => 0,
             Some(_) => 2 + checkbox,
         }
     }
@@ -3020,6 +3039,7 @@ impl Workspace {
                 Some(verb) => self.end_transaction_for_auto(verb, window, cx),
                 None => _ = self.cancel_auto_commit_prompt(cx),
             },
+            ("tx-history", _) => _ = self.close_tx_history(cx),
             ("delete", 0) => match deleting {
                 Some(PendingDelete::Query(name)) => self.delete_saved_query(name, window, cx),
                 Some(PendingDelete::Folder(name, _)) => self.delete_folder(name, cx),
@@ -3713,7 +3733,7 @@ impl Workspace {
             return None;
         }
         let syntax = profile.config.engine().syntax();
-        let statements = &profile.transaction_statements;
+        let statements = profile.transaction_statements();
         let shown = prompt.statements_shown;
         // A failed transaction only rolls back: a `COMMIT` would roll it back
         // under a button that said otherwise.
@@ -3889,9 +3909,159 @@ impl Workspace {
         )
     }
 
-    /// DBeaver-style Transaction History dialog/popover for Production
-    /// connections: lists every statement in the open transaction with its
-    /// query counter and lets the user roll back to a selected savepoint.
+    /// Non-blocking banner shown under the titlebar whenever any connected
+    /// profile (front or background) holds an open transaction with uncommitted
+    /// statements that has been idle past its warning threshold.
+    pub(crate) fn render_tx_idle_notice(
+        &self,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        let now = cx.background_executor().now();
+        let (profile_id, profile_name, idle_since, total, writes, reads, failed, tx_failed) =
+            self.profiles.iter().find_map(|profile| {
+                let warning = profile.tx_idle_warning.as_ref()?;
+                if warning.dismissed
+                    || !matches!(profile.state, ProfileState::Connected(_))
+                    || !profile.in_transaction
+                    || !profile.has_uncommitted_entries()
+                {
+                    return None;
+                }
+                let (total, writes, reads, failed) = profile.uncommitted_counts();
+                Some((
+                    profile.id.clone(),
+                    profile.name.clone(),
+                    warning.idle_since,
+                    total,
+                    writes,
+                    reads,
+                    failed,
+                    profile.transaction_failed(),
+                ))
+            })?;
+        let idle_secs = now.saturating_duration_since(idle_since).as_secs();
+        let idle_label = if idle_secs >= 3600 {
+            format!("idle {}h {}m", idle_secs / 3600, (idle_secs % 3600) / 60)
+        } else if idle_secs >= 60 {
+            format!("idle {}m", idle_secs / 60)
+        } else {
+            format!("idle {idle_secs}s")
+        };
+        let mut details = vec![format!(
+            "{total} uncommitted {}",
+            if total == 1 {
+                "statement"
+            } else {
+                "statements"
+            }
+        )];
+        if writes > 0 {
+            details.push(format!("{writes} write"));
+        }
+        if reads > 0 {
+            details.push(format!("{reads} read"));
+        }
+        if failed > 0 {
+            details.push(format!("{failed} failed"));
+        }
+        let message = format!(
+            "{profile_name}: transaction {idle_label} ({}). Roll back or commit to release locks.",
+            details.join(", ")
+        );
+        let rollback_id = profile_id.clone();
+        let commit_id = profile_id.clone();
+        let history_id = profile_id.clone();
+        let snooze_id = profile_id.clone();
+        let dismiss_id = profile_id;
+        Some(
+            div()
+                .debug_selector(|| "tx-idle-notice".into())
+                .flex_shrink_0()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(layout::SPACE_SM))
+                .px(px(layout::SPACE_MD))
+                .py(px(layout::SPACE_XS))
+                .bg(t.edited)
+                .border_b_1()
+                .border_color(t.border)
+                .text_size(px(layout::chrome(layout::TEXT_SM)))
+                .text_color(t.text)
+                .child(div().min_w_0().flex_1().child(message))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(layout::SPACE_XS))
+                        .child(
+                            button(
+                                "tx-idle-rollback",
+                                "Roll back",
+                                Tone::Danger,
+                                Control::Compact,
+                                t,
+                            )
+                            .debug_selector(|| "tx-idle-rollback".into())
+                            .on_click(cx.listener(
+                                move |workspace, _, _, cx| {
+                                    workspace.rollback_idle_profile(&rollback_id, cx);
+                                },
+                            )),
+                        )
+                        .children((!tx_failed).then(|| {
+                            button("tx-idle-commit", "Commit", Tone::Quiet, Control::Compact, t)
+                                .on_click(cx.listener(move |workspace, _, _, cx| {
+                                    workspace.commit_idle_profile(&commit_id, cx);
+                                }))
+                        }))
+                        .child(
+                            button(
+                                "tx-idle-history",
+                                "View history",
+                                Tone::Quiet,
+                                Control::Compact,
+                                t,
+                            )
+                            .on_click(cx.listener(
+                                move |workspace, _, _, cx| {
+                                    workspace.open_tx_history_for(&history_id, cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            button("tx-idle-snooze", "Snooze", Tone::Quiet, Control::Compact, t)
+                                .debug_selector(|| "tx-idle-snooze".into())
+                                .on_click(cx.listener(move |workspace, _, _, cx| {
+                                    workspace.snooze_tx_idle_warning(&snooze_id, cx);
+                                })),
+                        )
+                        .child(
+                            button(
+                                "tx-idle-dismiss",
+                                "Dismiss",
+                                Tone::Quiet,
+                                Control::Compact,
+                                t,
+                            )
+                            .debug_selector(|| "tx-idle-dismiss".into())
+                            .on_click(cx.listener(
+                                move |workspace, _, _, cx| {
+                                    workspace.dismiss_tx_idle_warning(&dismiss_id, cx);
+                                },
+                            )),
+                        ),
+                ),
+        )
+    }
+
+    /// Transaction History dialog for any connection with an open transaction:
+    /// lists uncommitted statements with filtering (All / Writes / Reads / DDL
+    /// / Failed / Undoable), sorting (Oldest / Newest), fuzzy search, copy, and
+    /// savepoint undo.
     pub(crate) fn render_tx_history(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let t = popup_theme(cx);
         let profile = self.profile()?;
@@ -3899,27 +4069,116 @@ impl Workspace {
             return None;
         }
         let syntax = profile.config.engine().syntax();
-        let entries = &profile.transaction_entries;
-        let selected = profile.session.tx_history_selected;
+        let active_filter = profile.session.tx_history_filter;
+        let active_order = profile.session.tx_history_order;
+        let search_input = profile.session.tx_history_search.clone();
+        let search_text = search_input.read(cx).value().to_string();
+        let query = crate::fuzzy::Query::new(&search_text);
+        let selected_id = profile.session.tx_history_selected;
         let failed = profile.transaction_failed();
-        let can_rollback_selected = selected
-            .and_then(|i| entries.get(i))
-            .is_some_and(|entry| entry.savepoint.is_some());
+        let busy = profile.tx_control_in_flight;
+        let tx_error = profile.session.tx_history_error.clone();
+        let (total_count, write_count, read_count, failed_count) = profile.uncommitted_counts();
+
+        let mut fuzzy = crate::fuzzy::Fuzzy::default();
+        let mut shown_entries: Vec<(usize, &crate::session::TransactionEntry)> = profile
+            .visible_transaction_entries()
+            .filter(|(_, entry)| active_filter.admits(entry))
+            .filter(|(_, entry)| {
+                query.is_empty()
+                    || fuzzy.score(&query, &entry.sql).is_some()
+                    || entry
+                        .tab_label
+                        .as_deref()
+                        .is_some_and(|label| fuzzy.score(&query, label).is_some())
+            })
+            .collect();
+        if active_order == crate::session::TxHistoryOrder::Newest {
+            shown_entries.reverse();
+        }
+        let selected_entry = selected_id.and_then(|id| {
+            profile
+                .visible_transaction_entries()
+                .find(|(_, entry)| entry.id == id)
+        });
+        let can_rollback_selected =
+            selected_entry.is_some_and(|(_, entry)| entry.savepoint.is_some());
+        let selected_seq = selected_entry.map(|(seq, _)| seq);
+
         let highlight = cx.theme().highlight_theme.clone();
         let code = fonts(cx).editor.clone();
         let close = cx.entity().downgrade();
+        let copy_sql = close.clone();
         let rollback_all = close.clone();
         let rollback_selected = close.clone();
         let commit = close.clone();
 
-        let list = if entries.is_empty() {
+        let mut summary_parts = vec![format!("{total_count} total")];
+        if write_count > 0 {
+            summary_parts.push(format!("{write_count} writes"));
+        }
+        if read_count > 0 {
+            summary_parts.push(format!("{read_count} reads"));
+        }
+        if failed_count > 0 {
+            summary_parts.push(format!("{failed_count} failed"));
+        }
+
+        let filter_pills = crate::session::TxHistoryFilter::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(index, filter)| {
+                let is_active = filter == active_filter;
+                let ws = cx.entity().downgrade();
+                ui::segmented_choice(
+                    ("tx-history-filter", index),
+                    filter.title(),
+                    is_active,
+                    true,
+                    t,
+                )
+                .debug_selector(move || {
+                    format!("tx-history-filter-{}", filter.title().to_lowercase())
+                })
+                .on_click(move |_, _, cx| {
+                    _ = ws.update(cx, |workspace, cx| {
+                        workspace.set_tx_history_filter(filter, cx);
+                    });
+                })
+            });
+
+        let order_pills = crate::session::TxHistoryOrder::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(index, order)| {
+                let is_active = order == active_order;
+                let ws = cx.entity().downgrade();
+                ui::segmented_choice(
+                    ("tx-history-order", index),
+                    order.title(),
+                    is_active,
+                    true,
+                    t,
+                )
+                .on_click(move |_, _, cx| {
+                    _ = ws.update(cx, |workspace, cx| {
+                        workspace.set_tx_history_order(order, cx);
+                    });
+                })
+            });
+
+        let list = if shown_entries.is_empty() {
             div()
                 .p(px(layout::SPACE_SM))
                 .rounded(px(layout::RADIUS_CONTROL))
                 .bg(t.surface)
                 .text_size(px(layout::chrome(layout::TEXT_SM)))
                 .text_color(t.text_muted)
-                .child("No statements executed in this transaction yet.")
+                .child(if total_count == 0 {
+                    "No statements executed in this transaction yet."
+                } else {
+                    "No uncommitted statements match the current filter."
+                })
                 .into_any_element()
         } else {
             div()
@@ -3932,22 +4191,38 @@ impl Workspace {
                 .gap(px(layout::SPACE_XS))
                 .rounded(px(layout::RADIUS_CONTROL))
                 .bg(t.surface)
-                .font_family(code)
                 .text_size(px(layout::chrome(layout::TEXT_SM)))
                 .text_color(t.text)
-                .children(entries.iter().enumerate().map(|(i, entry)| {
-                    let is_selected = selected == Some(i);
+                .children(shown_entries.into_iter().map(|(seq, entry)| {
+                    let entry_id = entry.id;
+                    let is_selected = selected_id == Some(entry_id);
                     let select = cx.entity().downgrade();
+                    let mut meta_parts = Vec::new();
+                    if let Some(label) = &entry.tab_label {
+                        meta_parts.push(label.clone());
+                    }
+                    if entry.origin == crate::session::TxEntryOrigin::GridEdit {
+                        meta_parts.push("grid edit".to_string());
+                    }
+                    if let Some(rows) = entry.rows {
+                        meta_parts.push(format!("{} rows", ui::group_thousands(rows)));
+                    } else if let Some(affected) = entry.affected {
+                        meta_parts.push(format!("{} affected", ui::group_thousands(affected)));
+                    }
+                    if let Some(ms) = entry.elapsed_ms {
+                        meta_parts.push(format!("{ms}ms"));
+                    }
+                    let meta = meta_parts.join(" · ");
                     let mut row = div()
-                        .id(("tx-history-entry", i))
-                        .debug_selector(move || format!("tx-history-entry-{i}"))
+                        .id(("tx-history-entry", entry_id as usize))
+                        .debug_selector(move || format!("tx-history-entry-{}", seq - 1))
                         .px(px(layout::SPACE_SM))
                         .py(px(layout::SPACE_XS))
                         .rounded(px(layout::RADIUS_CONTROL))
                         .cursor_pointer()
                         .flex()
-                        .items_start()
-                        .gap(px(layout::SPACE_SM))
+                        .flex_col()
+                        .gap(px(layout::SPACE_XS))
                         .bg(if is_selected {
                             gpui::Hsla::from(t.element_hover)
                         } else {
@@ -3955,29 +4230,81 @@ impl Workspace {
                         })
                         .on_click(move |_, _, cx| {
                             _ = select.update(cx, |workspace, cx| {
-                                workspace.select_tx_history_entry(i, cx);
+                                workspace.select_tx_history_entry(entry_id, cx);
                             });
                         })
                         .child(
                             div()
-                                .flex_shrink_0()
-                                .text_color(t.text_faint)
-                                .child(format!("#{}", i + 1)),
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(layout::SPACE_SM))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(layout::SPACE_XS))
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .font_family(code.clone())
+                                                .text_color(t.text_faint)
+                                                .child(format!("#{seq}")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(layout::chrome(layout::TEXT_XS)))
+                                                .text_color(if entry.kind.is_write_or_ddl() {
+                                                    t.accent
+                                                } else {
+                                                    t.text_faint
+                                                })
+                                                .child(entry.kind.badge()),
+                                        )
+                                        .children(
+                                            (entry.status
+                                                != crate::session::TxEntryStatus::Succeeded)
+                                                .then(|| {
+                                                    div()
+                                                        .text_size(px(layout::chrome(
+                                                            layout::TEXT_XS,
+                                                        )))
+                                                        .text_color(if entry.failed() {
+                                                            t.danger
+                                                        } else {
+                                                            t.text_muted
+                                                        })
+                                                        .child(entry.status.label())
+                                                }),
+                                        )
+                                        .children((!meta.is_empty()).then(|| {
+                                            div()
+                                                .text_size(px(layout::chrome(layout::TEXT_XS)))
+                                                .text_color(t.text_faint)
+                                                .child(meta)
+                                        })),
+                                )
+                                .children(entry.savepoint.is_some().then(|| {
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(layout::chrome(layout::TEXT_XS)))
+                                        .text_color(t.text_faint)
+                                        .child("sp")
+                                })),
                         )
                         .child(
-                            div().flex_1().min_w_0().children(
+                            div().min_w_0().font_family(code.clone()).children(
                                 code_lines(&entry.sql, syntax, &highlight)
                                     .into_iter()
                                     .map(|line| div().child(line)),
                             ),
                         );
-                    if entry.savepoint.is_some() {
+                    if let Some(error) = &entry.error {
                         row = row.child(
                             div()
-                                .flex_shrink_0()
                                 .text_size(px(layout::chrome(layout::TEXT_XS)))
-                                .text_color(t.text_faint)
-                                .child("sp"),
+                                .text_color(t.danger)
+                                .child(error.clone()),
                         );
                     }
                     row
@@ -3997,20 +4324,45 @@ impl Workspace {
                     dialog(t)
                         .child(section_label(
                             t,
-                            &format!("Transaction History ({})", entries.len()),
+                            &format!("Transaction History ({})", summary_parts.join(" · ")),
                         ))
                         .child(
                             div()
                                 .text_size(px(layout::chrome(layout::TEXT_SM)))
                                 .text_color(t.text_muted)
                                 .child(
-                                    "Select a statement to roll back to its savepoint, or commit / roll back the entire transaction.",
+                                    "Statements executed in this open transaction and not yet committed. Select one with a savepoint (sp) to undo from it.",
                                 ),
                         )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(layout::SPACE_XS))
+                                .child(ui::segmented(t).children(filter_pills))
+                                .child(ui::segmented(t).children(order_pills)),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .child(Input::new(&search_input)),
+                        )
+                        .children(tx_error.map(|error| {
+                            div()
+                                .p(px(layout::SPACE_SM))
+                                .rounded(px(layout::RADIUS_CONTROL))
+                                .bg(t.deleted)
+                                .text_size(px(layout::chrome(layout::TEXT_XS)))
+                                .text_color(t.danger)
+                                .child(error)
+                        }))
                         .child(list)
                         .child(
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .justify_end()
                                 .gap(px(layout::SPACE_SM))
                                 .child(
@@ -4023,21 +4375,36 @@ impl Workspace {
                                     )
                                     .on_click(move |_, _, cx| {
                                         _ = close.update(cx, |workspace, cx| {
-                                            workspace.toggle_tx_history(cx);
+                                            workspace.close_tx_history(cx);
                                         });
                                     }),
                                 )
-                                .child(
+                                .children(selected_id.is_some().then(|| {
                                     button(
-                                        "rollback-all-tx-history",
-                                        "Roll back all",
+                                        "copy-tx-history-sql",
+                                        "Copy SQL",
                                         Tone::Quiet,
                                         Control::Standard,
                                         t,
                                     )
+                                    .on_click(move |_, _, cx| {
+                                        _ = copy_sql.update(cx, |workspace, cx| {
+                                            workspace.copy_selected_tx_sql(cx);
+                                        });
+                                    })
+                                }))
+                                .child(
+                                    button(
+                                        "rollback-all-tx-history",
+                                        "Roll back all",
+                                        Tone::Danger,
+                                        Control::Standard,
+                                        t,
+                                    )
+                                    .disabled(busy)
                                     .on_click(move |_, window, cx| {
                                         _ = rollback_all.update(cx, |workspace, cx| {
-                                            workspace.toggle_tx_history(cx);
+                                            workspace.close_tx_history(cx);
                                             workspace.rollback_transaction(
                                                 &RollbackTransaction,
                                                 window,
@@ -4047,18 +4414,20 @@ impl Workspace {
                                     }),
                                 )
                                 .children((can_rollback_selected).then(|| {
-                                    let idx = selected.unwrap_or(0);
+                                    let entry_id = selected_id.unwrap_or(0);
+                                    let seq = selected_seq.unwrap_or(1);
                                     button(
                                         "rollback-selected-tx-history",
-                                        format!("Undo from #{}", idx + 1),
+                                        format!("Undo from #{seq}"),
                                         Tone::Quiet,
                                         Control::Standard,
                                         t,
                                     )
-                                    .on_click(move |_, window, cx| {
+                                    .disabled(busy)
+                                    .on_click(move |_, _, cx| {
                                         _ = rollback_selected.update(cx, |workspace, cx| {
-                                            workspace.rollback_to_transaction_entry(
-                                                idx, window, cx,
+                                            workspace.rollback_to_transaction_entry_id(
+                                                entry_id, cx,
                                             );
                                         });
                                     })
@@ -4071,9 +4440,10 @@ impl Workspace {
                                         Control::Standard,
                                         t,
                                     )
+                                    .disabled(busy)
                                     .on_click(move |_, window, cx| {
                                         _ = commit.update(cx, |workspace, cx| {
-                                            workspace.toggle_tx_history(cx);
+                                            workspace.close_tx_history(cx);
                                             workspace.commit_transaction(
                                                 &CommitTransaction,
                                                 window,

@@ -4233,7 +4233,11 @@ pub(crate) fn render_transaction(
         profile.connection_type.is_production(),
         profile.tx_control_in_flight,
     );
-    let tx_count = profile.transaction_entries.len();
+    let (total_tx, _writes_tx, _reads_tx, failed_tx) = profile.uncommitted_counts();
+    let idle_warn = profile
+        .tx_idle_warning
+        .as_ref()
+        .is_some_and(|warning| !warning.dismissed);
     // Only Roll back ends a failed transaction: a COMMIT would roll it back.
     let failed = profile.transaction_failed();
     let mut control = div()
@@ -4248,15 +4252,33 @@ pub(crate) fn render_transaction(
                 .child("Tx"),
         );
     if is_production {
-        control = control.child(choice_chip(
-            ("auto-commit", 0usize),
-            "Manual",
-            true,
-            cx,
-            move |workspace, window, cx| {
-                workspace.toggle_auto_commit(&ToggleAutoCommit, window, cx);
-            },
-        ));
+        // Stay honest when Production's opening BEGIN failed and the server
+        // is still autocommitting: never light up Manual over an auto session.
+        if !auto_commit || busy {
+            control = control.child(choice_chip(
+                ("auto-commit", 0usize),
+                "Manual",
+                !auto_commit,
+                cx,
+                move |workspace, window, cx| {
+                    workspace.toggle_auto_commit(&ToggleAutoCommit, window, cx);
+                },
+            ));
+        } else {
+            control = control.child(
+                button(
+                    "retry-production-manual",
+                    "Retry Manual",
+                    Tone::Danger,
+                    Control::Compact,
+                    t,
+                )
+                .tooltip("Opening Manual transaction failed; session is still auto-commit.")
+                .on_click(cx.listener(|workspace, _: &ClickEvent, window, cx| {
+                    workspace.retry_production_manual(window, cx);
+                })),
+            );
+        }
     } else {
         control = control.children([(true, "Auto"), (false, "Manual")].map(|(choice, label)| {
             choice_chip(
@@ -4278,17 +4300,26 @@ pub(crate) fn render_transaction(
         }));
     }
     if open || busy {
+        let status_text = match (busy, failed, idle_warn, failed_tx) {
+            (true, _, _, _) => "working…".to_string(),
+            (false, true, _, _) => "failed".to_string(),
+            (false, false, true, 0) => "idle".to_string(),
+            (false, false, true, n) => format!("idle · {n} failed"),
+            (false, false, false, 0) => "open".to_string(),
+            (false, false, false, n) => format!("open · {n} failed"),
+        };
+        let status_color = if failed || idle_warn || failed_tx > 0 {
+            t.danger
+        } else {
+            t.text_muted
+        };
         control = control
             .child(
                 div()
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .text_color(t.text_muted)
-                    .child(match (busy, failed) {
-                        (true, _) => "working…",
-                        (false, true) => "failed",
-                        (false, false) => "open",
-                    }),
+                    .text_color(status_color)
+                    .child(status_text),
             )
             .children((open && !failed).then(|| {
                 button(
@@ -4316,10 +4347,10 @@ pub(crate) fn render_transaction(
                     workspace.rollback_transaction(&RollbackTransaction, window, cx);
                 }))
             }))
-            .children((open && is_production).then(|| {
+            .children(open.then(|| {
                 button(
                     "tx-history",
-                    format!("History ({tx_count})"),
+                    format!("History ({total_tx})"),
                     Tone::Quiet,
                     Control::Compact,
                     t,

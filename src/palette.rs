@@ -633,6 +633,8 @@ enum Outcome {
     Succeeded,
     Failed,
     Cancelled,
+    /// Currently open inside the active transaction, not yet committed.
+    Uncommitted,
 }
 
 /// What History knows of a row's last run. All `None` for a statement from
@@ -663,19 +665,23 @@ impl Ran {
 
 /// Which runs History lists. A cancelled run is neither a success nor a
 /// failure, so only All lists it, and so a run that never answered.
+/// `Uncommitted` lists the active transaction's statements directly (never
+/// deduplicated with disk history).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HistoryStatus {
     #[default]
     All,
     Succeeded,
     Failed,
+    Uncommitted,
 }
 
 impl HistoryStatus {
-    const ALL: [HistoryStatus; 3] = [
+    const ALL: [HistoryStatus; 4] = [
         HistoryStatus::All,
         HistoryStatus::Succeeded,
         HistoryStatus::Failed,
+        HistoryStatus::Uncommitted,
     ];
 
     fn title(self) -> &'static str {
@@ -683,14 +689,16 @@ impl HistoryStatus {
             HistoryStatus::All => "All",
             HistoryStatus::Succeeded => "Succeeded",
             HistoryStatus::Failed => "Failed",
+            HistoryStatus::Uncommitted => "Uncommitted",
         }
     }
 
     fn admits(self, outcome: Option<Outcome>) -> bool {
         match self {
-            HistoryStatus::All => true,
+            HistoryStatus::All => outcome != Some(Outcome::Uncommitted),
             HistoryStatus::Succeeded => outcome == Some(Outcome::Succeeded),
             HistoryStatus::Failed => outcome == Some(Outcome::Failed),
+            HistoryStatus::Uncommitted => outcome == Some(Outcome::Uncommitted),
         }
     }
 }
@@ -3408,12 +3416,17 @@ fn column_items(profile: &Profile, cx: &App) -> Vec<Item> {
 }
 
 /// Every statement this profile has run, newest first, each with when it last
-/// ran and how that went.
+/// ran and how that went, plus uncommitted entries from the active transaction
+/// for `HistoryStatus::Uncommitted`.
 fn history_items(profile: &Profile) -> Vec<Item> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_millis() as u64);
-    profile
+    let uncommitted_sqls: std::collections::HashSet<&str> = profile
+        .visible_transaction_entries()
+        .map(|(_, entry)| entry.sql.as_str())
+        .collect();
+    let mut items: Vec<Item> = profile
         .session
         .history
         .iter()
@@ -3421,6 +3434,14 @@ fn history_items(profile: &Profile) -> Vec<Item> {
         // as, so collapsing the whitespace is also what makes `select from
         // accounts` find a statement whose `FROM` was on its own line.
         .map(|entry| {
+            let mut hint = history_hint(entry, now);
+            if uncommitted_sqls.contains(entry.sql.as_str()) {
+                hint = if hint.is_empty() {
+                    "uncommitted".to_string()
+                } else {
+                    format!("{hint} · uncommitted")
+                };
+            }
             Item::new(
                 one_line(&entry.sql),
                 icon::HISTORY,
@@ -3428,10 +3449,47 @@ fn history_items(profile: &Profile) -> Vec<Item> {
             )
             .mono()
             .scope(Scope::History)
-            .hint(history_hint(entry, now))
+            .hint(hint)
             .ran(Ran::of(entry))
         })
-        .collect()
+        .collect();
+
+    // Separate live uncommitted list (newest first) so repeated statements
+    // inside the open transaction are never collapsed by `.history.jsonl` dedup.
+    let mut live: Vec<_> = profile.visible_transaction_entries().collect();
+    live.reverse();
+    for (seq, entry) in live {
+        let mut parts = vec![
+            format!("#{seq}"),
+            entry.kind.badge().to_lowercase(),
+            "uncommitted".to_string(),
+        ];
+        if entry.status != crate::session::TxEntryStatus::Succeeded {
+            parts.push(entry.status.label().to_string());
+        }
+        if entry.savepoint.is_some() {
+            parts.push("sp".to_string());
+        }
+        if let Some(ms) = entry.elapsed_ms {
+            parts.push(took(ms));
+        }
+        let mut item = Item::new(
+            one_line(&entry.sql),
+            icon::HISTORY,
+            Command::RecallStatement(entry.sql.clone()),
+        )
+        .mono()
+        .scope(Scope::History)
+        .hint(parts.join(" · "))
+        .ran(Ran {
+            outcome: Some(Outcome::Uncommitted),
+            ms: entry.elapsed_ms,
+            rows: entry.rows,
+        });
+        item.in_all = false;
+        items.push(item);
+    }
+    items
 }
 
 /// A run, at a glance: when, what it came to, and how long it took. Empty for

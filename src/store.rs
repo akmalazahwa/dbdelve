@@ -254,6 +254,12 @@ pub struct StoredProfile {
     /// later change of unit is a rename. A scalar, so it comes before `ssh`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_timeout_minutes: Option<u32>,
+    /// Whole minutes an open transaction with uncommitted statements may sit
+    /// idle before warning the user to roll back or commit. Absent follows the
+    /// app-wide setting; `0` turns it off for this profile. A scalar, so it
+    /// comes before `ssh`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_idle_warn_minutes: Option<u32>,
     /// The session time zone this profile connects with: a name or an offset,
     /// checked when read. Absent leaves the server's own. A scalar, so it comes
     /// before `ssh`.
@@ -961,6 +967,12 @@ pub struct StoredSettings {
     /// reads as on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grid_show_types: Option<bool>,
+    /// Default whole minutes an open transaction with uncommitted statements
+    /// may sit idle before showing a rollback warning banner. Absent uses the
+    /// built-in default (5 min); `0` turns it off globally. A scalar, above the
+    /// tables.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_idle_warn_minutes: Option<u32>,
     /// Whether the offer to move the saved queries out of the support
     /// directory was turned down or taken. Absent until either.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4616,6 +4628,7 @@ user = "shayan"
                 startup_script: None,
                 keep_alive_seconds: None,
                 idle_timeout_minutes: None,
+                tx_idle_warn_minutes: None,
                 time_zone: None,
                 driver_properties: Vec::new(),
                 ssh: None,
@@ -4697,6 +4710,7 @@ user = "shayan"
             startup_script: None,
             keep_alive_seconds: None,
             idle_timeout_minutes: None,
+            tx_idle_warn_minutes: None,
             time_zone: None,
             driver_properties: Vec::new(),
             ssh: None,
@@ -4959,6 +4973,7 @@ open_objects = []
             startup_script: None,
             keep_alive_seconds: None,
             idle_timeout_minutes: None,
+            tx_idle_warn_minutes: None,
             time_zone: None,
             driver_properties: Vec::new(),
             ssh: None,
@@ -6314,6 +6329,7 @@ folder = "Hot"
             startup_script: None,
             keep_alive_seconds: None,
             idle_timeout_minutes: None,
+            tx_idle_warn_minutes: None,
             time_zone: None,
             driver_properties: Vec::new(),
             ssh: None,
@@ -6422,6 +6438,7 @@ folder = "Hot"
             startup_script: None,
             keep_alive_seconds: None,
             idle_timeout_minutes: None,
+            tx_idle_warn_minutes: None,
             time_zone: None,
             driver_properties: Vec::new(),
             ssh: None,
@@ -6516,6 +6533,7 @@ folder = "Hot"
             startup_script: None,
             keep_alive_seconds: None,
             idle_timeout_minutes: None,
+            tx_idle_warn_minutes: None,
             time_zone: None,
             driver_properties: Vec::new(),
             ssh: None,
@@ -6656,6 +6674,7 @@ open_objects = []
             startup_script: None,
             keep_alive_seconds: None,
             idle_timeout_minutes: None,
+            tx_idle_warn_minutes: None,
             time_zone: None,
             driver_properties: Vec::new(),
             ssh: None,
@@ -6744,6 +6763,7 @@ open_objects = []
                 qualify_completions: Some(true),
                 alias_completions: Some(true),
                 run_unreadable: Some(true),
+                tx_idle_warn_minutes: None,
                 verbose_logging: Some(true),
                 welcomed: Some(true),
                 view_mode: Some("complex".into()),
@@ -6844,6 +6864,7 @@ open_objects = []
                     startup_script: None,
                     keep_alive_seconds: None,
                     idle_timeout_minutes: None,
+                    tx_idle_warn_minutes: None,
                     time_zone: None,
                     driver_properties: Vec::new(),
                     ssh: None,
@@ -6905,6 +6926,7 @@ open_objects = []
                     startup_script: None,
                     keep_alive_seconds: None,
                     idle_timeout_minutes: None,
+                    tx_idle_warn_minutes: None,
                     time_zone: None,
                     driver_properties: Vec::new(),
                     ssh: None,
@@ -7899,6 +7921,7 @@ active = true
             startup_script: None,
             keep_alive_seconds: None,
             idle_timeout_minutes: None,
+            tx_idle_warn_minutes: None,
             time_zone: None,
             driver_properties: Vec::new(),
             ssh: None,
@@ -8565,6 +8588,7 @@ name = \"accounts\"
             startup_script: None,
             keep_alive_seconds: None,
             idle_timeout_minutes: None,
+            tx_idle_warn_minutes: None,
             time_zone: None,
             driver_properties: Vec::new(),
             ssh: None,
@@ -8715,6 +8739,7 @@ name = \"accounts\"
             startup_script: None,
             keep_alive_seconds: None,
             idle_timeout_minutes: None,
+            tx_idle_warn_minutes: None,
             time_zone: None,
             driver_properties: Vec::new(),
             ssh: None,

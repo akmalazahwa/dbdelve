@@ -358,6 +358,7 @@ impl Workspace {
             sidebar_show_sizes: Some(self.settings.show_sizes),
             sidebar_show_counts: Some(self.settings.show_counts),
             grid_show_types: Some(self.settings.show_column_types),
+            tx_idle_warn_minutes: Some(self.settings.tx_idle_warn_minutes.unwrap_or(0)),
             queries_move_dismissed: Some(self.settings.queries_move_dismissed)
                 .filter(|dismissed| *dismissed),
             edit_mode: (self.settings.edit_mode != EditMode::default())
@@ -566,6 +567,9 @@ impl Workspace {
                 idle_timeout: stored
                     .idle_timeout_minutes
                     .filter(|minutes| closes_idle && (1..=MAX_IDLE_TIMEOUT).contains(minutes)),
+                tx_idle_warn: stored
+                    .tx_idle_warn_minutes
+                    .filter(|minutes| *minutes <= MAX_IDLE_TIMEOUT),
             },
             keep_alive_task: None,
             last_activity: cx.background_executor().now(),
@@ -591,9 +595,12 @@ impl Workspace {
             in_transaction: false,
             autocommit_off: false,
             transaction_aborted: false,
-            transaction_statements: Vec::new(),
             transaction_entries: Vec::new(),
+            next_tx_entry_id: 0,
             savepoint_counter: 0,
+            tx_last_activity: None,
+            tx_idle_task: None,
+            tx_idle_warning: None,
             transaction_sends: Arc::default(),
             transaction_in_flight: None,
             tx_control_in_flight: false,
@@ -699,9 +706,12 @@ impl Workspace {
             in_transaction: false,
             autocommit_off: false,
             transaction_aborted: false,
-            transaction_statements: Vec::new(),
             transaction_entries: Vec::new(),
+            next_tx_entry_id: 0,
             savepoint_counter: 0,
+            tx_last_activity: None,
+            tx_idle_task: None,
+            tx_idle_warning: None,
             transaction_sends: Arc::default(),
             transaction_in_flight: None,
             tx_control_in_flight: false,
@@ -1312,6 +1322,9 @@ impl Workspace {
                         profile.session.production_begin_attempted = false;
                     }
                     self.remember_profiles(cx);
+                    if connection_type.is_production() {
+                        self.ensure_production_manual_for(&id, false, cx);
+                    }
                 }
                 if self.group_of(&id) != project.as_deref()
                     && let Some(index) = self.profiles.iter().position(|profile| profile.id == id)
@@ -1378,6 +1391,7 @@ impl Workspace {
         let script_changed = profile.behaviour.startup_script != behaviour.startup_script;
         let keep_alive_changed = profile.behaviour.keep_alive != behaviour.keep_alive;
         let idle_changed = profile.behaviour.idle_timeout != behaviour.idle_timeout;
+        let tx_idle_changed = profile.behaviour.tx_idle_warn != behaviour.tx_idle_warn;
         profile.behaviour = behaviour;
         self.remember_profiles(cx);
         if keep_alive_changed {
@@ -1389,6 +1403,9 @@ impl Workspace {
             // Counted from the last use, so a longer timeout is not cut short
             // by one that was shorter, and a cleared one drops the timer.
             self.arm_idle(id, cx);
+        }
+        if tx_idle_changed {
+            self.arm_tx_idle(id, cx);
         }
         let profile = &mut self.profiles[index];
         if profile.connection().is_none() {
@@ -2153,11 +2170,8 @@ impl Workspace {
         profile.keep_alive_task = None;
         profile.idle_task = None;
         profile.state = ProfileState::Idle;
-        profile.in_transaction = false;
+        profile.reset_transaction_state();
         profile.autocommit_off = false;
-        profile.transaction_statements.clear();
-        profile.transaction_entries.clear();
-        profile.savepoint_counter = 0;
         profile.transaction_in_flight = None;
         profile.tx_control_in_flight = false;
         profile.session.auto_after_end = None;
@@ -2853,17 +2867,15 @@ impl Workspace {
         profile.state = ProfileState::Connecting {
             _attempt: attempt.guard(),
         };
-        profile.in_transaction = false;
+        profile.reset_transaction_state();
         profile.autocommit_off = false;
-        profile.transaction_statements.clear();
-        profile.transaction_entries.clear();
-        profile.savepoint_counter = 0;
         profile.transaction_in_flight = None;
         profile.tx_control_in_flight = false;
         profile.session.auto_after_end = None;
         profile.session.manual_after_begin = None;
         profile.session.production_begin_attempted = false;
         profile.session.refresh_on_connect = None;
+        profile.session.clear_prompts();
         // The transaction it was holding died with the session, and silently
         // opening another on a connection the user has just watched drop is
         // the kind of surprise this feature exists to avoid.
@@ -3103,6 +3115,7 @@ impl Workspace {
                     workspace.mark_activity(&id, cx);
                     workspace.arm_keep_alive(&id, cx);
                     workspace.arm_idle(&id, cx);
+                    workspace.ensure_production_manual_for(&id, false, cx);
                     match kept {
                         true => workspace.catalog_kept(&id, generation, cx),
                         false => workspace.load_catalog(&id, generation, cx),
@@ -4345,6 +4358,9 @@ impl Workspace {
             profile.session.pending_extension = warning;
         }
         self.connect_active(cx);
+        if let Some(id) = self.profile().map(|profile| profile.id.clone()) {
+            self.ensure_production_manual_for(&id, false, cx);
+        }
         self.resume_parked(cx);
         // A connect that landed while this profile was behind another one ran
         // nothing on its tab in front, which may still be a restored snapshot

@@ -1652,6 +1652,10 @@ impl Workspace {
             self.cancel_auto_commit_prompt(cx);
             return;
         }
+        if self.render_tx_history(cx).is_some() {
+            self.close_tx_history(cx);
+            return;
+        }
         if self.render_quit(cx).is_some() {
             self.cancel_quit(cx);
             return;

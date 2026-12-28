@@ -2378,22 +2378,32 @@ impl Workspace {
         // profile's own session waits for another's to land: each runs in a
         // job of its own, racing for the session, so the server may run them
         // in either order, and the open flag is read off the order they went.
-        if !generated
+        // Background transaction control (`BEGIN`, `COMMIT`, `ROLLBACK`,
+        // `ROLLBACK TO SAVEPOINT`) owns the profile's own session while it is
+        // in flight: block all user statements and own-session edits so nothing
+        // races on the mutex or lands in the wrong transaction record.
+        let blocked_by_tx_control = profile.tx_control_in_flight
             && binding.is_none()
             && lane.is_none()
             && explain.is_none()
-            && (profile.tx_control_in_flight
-                || profile
-                    .transaction_in_flight
-                    .is_some_and(|other| other != tab))
-            && sql::leaves(engine, &sql).transaction.is_some()
-        {
-            profile.session.tab_notice = Some((
-                tab,
+            && (!generated || edit);
+        let blocked_by_other_tab_tx = !generated
+            && binding.is_none()
+            && lane.is_none()
+            && explain.is_none()
+            && profile
+                .transaction_in_flight
+                .is_some_and(|other| other != tab)
+            && sql::leaves(engine, &sql).transaction.is_some();
+        if blocked_by_tx_control || blocked_by_other_tab_tx {
+            let reason = if blocked_by_tx_control {
+                "The statement was not run: a transaction control statement is still running on \
+                 this connection."
+            } else {
                 "The statement was not run: a statement opening or ending the transaction is \
                  still running in another tab."
-                    .into(),
-            ));
+            };
+            profile.session.tab_notice = Some((tab, reason.into()));
             self.drop_parked(tab, refresh);
             // A queue's statement: the rest of the selection is not sent past
             // it, and what already ran stays on the strip.
@@ -2708,6 +2718,25 @@ impl Workspace {
         // Not a bound tab's: what it leaves is left on the session of its
         // database, which is not the profile's own.
         let mut pre_savepoint_sql: Option<String> = None;
+        let mut tx_entry_id: Option<u64> = None;
+        let mut touches_tx_activity = false;
+        let tx_tab_label = self
+            .issued_to(&id, generation)
+            .and_then(|profile| match tab {
+                Tab::Query(query_id) => profile.session.query_tab(query_id).map(|query| {
+                    query
+                        .file
+                        .as_ref()
+                        .map(|file| crate::sql_file::file_name(&file.path).to_string())
+                        .unwrap_or_else(|| format!("Query {}", query.id + 1))
+                }),
+                Tab::Object(object_id) => profile
+                    .session
+                    .objects
+                    .iter()
+                    .find(|object| object.id == object_id)
+                    .map(|object| object.name.clone()),
+            });
         if !generated
             && binding.is_none()
             && let Some(profile) = self.issued_to(&id, generation)
@@ -2744,7 +2773,7 @@ impl Workspace {
                 let lone = sql::after_last_end(engine, text).is_empty();
                 // Where the record stands as it goes: what other tabs send
                 // before it lands may run in the transaction it opens.
-                let since = profile.transaction_statements.len();
+                let since = profile.transaction_entries.len();
                 ending = Some((
                     sql.clone(),
                     lone,
@@ -2753,26 +2782,37 @@ impl Workspace {
                     since,
                 ));
             } else {
-                let upper = sql.trim_start().to_ascii_uppercase();
-                let is_sp_cmd = upper.starts_with("SAVEPOINT")
-                    || upper.starts_with("SAVE TRANSACTION")
-                    || upper.starts_with("RELEASE");
-                let sp_name = (profile.connection_type.is_production()
-                    && !profile.auto_commit
+                let kind = sql::statement_kind(engine, text);
+                // Create automatic savepoints for all Manual-mode connections
+                // whose engine supports them. Skip pure reads unless the
+                // engine aborts the whole transaction on error (Postgres).
+                let needs_sp = !matches!(
+                    kind,
+                    sql::StatementKind::Savepoint | sql::StatementKind::Bracket
+                ) && (kind != sql::StatementKind::Read
+                    || engine.failure_aborts_transaction());
+                let sp_name = (!profile.auto_commit
                     && profile.in_transaction
                     && !profile.transaction_failed()
                     && !alongside
                     && !role_change
-                    && !is_sp_cmd
-                    && !sql::rolls_back_to_savepoint(engine, &sql)
-                    && leaves.transaction.is_none())
-                .then(|| {
-                    let name = profile.next_savepoint_name();
-                    pre_savepoint_sql = engine.savepoint_sql(&name);
-                    pre_savepoint_sql.as_ref().map(|_| name)
-                })
-                .flatten();
-                profile.record_sent_with_savepoint(&sql, leaves.transaction, sp_name);
+                    && !sql::is_savepoint_command(engine, text)
+                    && !sql::rolls_back_to_savepoint(engine, text)
+                    && leaves.transaction.is_none()
+                    && needs_sp)
+                    .then(|| {
+                        let name = profile.next_savepoint_name();
+                        pre_savepoint_sql = engine.savepoint_sql(&name);
+                        pre_savepoint_sql.as_ref().map(|_| name)
+                    })
+                    .flatten();
+                tx_entry_id = profile.record_sent_entry(
+                    &sql,
+                    leaves.transaction,
+                    sp_name,
+                    crate::session::TxEntryOrigin::User,
+                    tx_tab_label.clone(),
+                );
                 if let Some(open) = leaves.transaction {
                     if open && !profile.in_transaction {
                         profile.transaction_aborted = false;
@@ -2780,6 +2820,8 @@ impl Workspace {
                     profile.in_transaction = open;
                     published = Some(profile.transaction_sent());
                 }
+                touches_tx_activity =
+                    profile.in_transaction && profile.has_uncommitted_entries() && !alongside;
             }
             profile.session_changed |= leaves.settings;
         }
@@ -2812,9 +2854,20 @@ impl Workspace {
         if generated
             && edit
             && refusal.is_none()
+            && binding.is_none()
             && let Some(profile) = self.issued_to(&id, generation)
         {
-            profile.record_sent(&sql, None);
+            tx_entry_id = profile.record_sent_entry(
+                &sql,
+                None,
+                None,
+                crate::session::TxEntryOrigin::GridEdit,
+                tx_tab_label,
+            );
+            touches_tx_activity = profile.in_transaction && profile.has_uncommitted_entries();
+        }
+        if touches_tx_activity {
+            self.mark_tx_activity(&id, cx);
         }
         // A plan is never cut short: its rows are the plan, not data.
         let limit = match tab {
@@ -2944,6 +2997,8 @@ impl Workspace {
             let mut unknown = false;
             // A draft's rows read back after their writes, by step.
             let mut written_rows = Vec::new();
+            // Whether creating the automatic pre-statement savepoint failed.
+            let mut sp_failed = false;
             // The rows of an ordered apply that was written before it stopped,
             // which the landing takes out of the draft.
             let mut applied = Vec::new();
@@ -3009,8 +3064,18 @@ impl Workspace {
                 }
                 (None, false, false, Some(_)) => connection.query_unplaced(&sql, &cancel, fetch),
                 (None, false, false, None) => {
-                    if let Some(sp_sql) = &pre_savepoint_sql {
-                        let _ = connection.query(sp_sql, &cancel, crate::db::Fetch::default());
+                    if let Some(sp_sql) = &pre_savepoint_sql
+                        && let Err(sp_err) =
+                            connection.query(sp_sql, &cancel, crate::db::Fetch::default())
+                    {
+                        sp_failed = true;
+                        return Err(DbError {
+                            message: format!(
+                                "Could not create automatic savepoint before running the statement: {}",
+                                sp_err.message
+                            ),
+                            position: None,
+                        });
                     }
                     connection.query(&sql, &cancel, fetch)
                 }
@@ -3046,6 +3111,7 @@ impl Workspace {
                 unknown,
                 (applied, written),
                 written_rows,
+                sp_failed,
             )
         };
         let number = crate::logging::connection_number(&id);
@@ -3124,15 +3190,33 @@ impl Workspace {
             // Blocks for as long as the server takes, and statements queued
             // behind it on the same session block on its lock, so none of them
             // may hold one of the executor's threads (`spawn_blocking`).
-            let (result, lost, read_back, unknown, (applied, written), written_rows, bound) = match ready {
+            let (
+                result,
+                lost,
+                read_back,
+                unknown,
+                (applied, written),
+                written_rows,
+                sp_failed,
+                bound,
+            ) = match ready {
                 Ok((connection, bound)) => {
-                    let (result, lost, read_back, unknown, applied, written_rows) =
+                    let (result, lost, read_back, unknown, applied, written_rows, sp_failed) =
                         spawn_blocking(cx.background_executor(), {
                             let bound = bound.clone();
                             move || work(connection, bound)
                         })
                         .await;
-                    (result, lost, read_back, unknown, applied, written_rows, bound)
+                    (
+                        result,
+                        lost,
+                        read_back,
+                        unknown,
+                        applied,
+                        written_rows,
+                        sp_failed,
+                        bound,
+                    )
                 }
                 Err(error) => (
                     Err(error),
@@ -3141,6 +3225,7 @@ impl Workspace {
                     false,
                     (Vec::new(), 0),
                     Vec::new(),
+                    false,
                     None,
                 ),
             };
@@ -3215,6 +3300,7 @@ impl Workspace {
                     {
                         profile.session.draft_out.retain(|out| *out != tab);
                     }
+                    let mut reopen_production = false;
                     let (succeeded, produced_grid, plan, rest, notice, landed) = {
                         let Some(profile) = workspace.issued_to(&id, generation) else {
                             // An edit a reconnect dropped the landing of may
@@ -3397,17 +3483,56 @@ impl Workspace {
                             left_manual = profile.ended_by_server(sent_at);
                         }
                         let ended_by_server = error.is_some_and(crate::db::transaction_rolled_back);
-                        if let Some((rb_tab, rb_index)) = profile.session.pending_rollback_to
-                            && rb_tab == tab
-                        {
-                            profile.session.pending_rollback_to = None;
-                            if error.is_none() {
-                                profile.transaction_entries.truncate(rb_index);
-                                profile.transaction_statements.truncate(rb_index);
+                        if let Some(entry_id) = tx_entry_id {
+                            if sp_failed {
+                                profile.clear_tx_entry_savepoint(entry_id);
                             }
+                            let (status, rows, affected, error_text) = match &result {
+                                Ok(ran) => {
+                                    let returned = !ran.columns.is_empty();
+                                    let status = if ran.stopped == Some(Stopped::Cancelled) {
+                                        crate::session::TxEntryStatus::Cancelled
+                                    } else {
+                                        crate::session::TxEntryStatus::Succeeded
+                                    };
+                                    (
+                                        status,
+                                        returned.then(|| ran.total_rows() as u64),
+                                        ran.rows_affected.filter(|_| !returned),
+                                        None,
+                                    )
+                                }
+                                Err(err) => {
+                                    let is_cancel = db::is_cancel(target, err);
+                                    (
+                                        if is_cancel {
+                                            crate::session::TxEntryStatus::Cancelled
+                                        } else {
+                                            crate::session::TxEntryStatus::Failed
+                                        },
+                                        None,
+                                        None,
+                                        (!is_cancel).then(|| err.message.clone()),
+                                    )
+                                }
+                            };
+                            profile.mark_tx_entry_finished(
+                                entry_id,
+                                status,
+                                started.elapsed().as_millis() as u64,
+                                rows,
+                                affected,
+                                error_text,
+                            );
                         }
                         if left_manual && profile.connection_type.is_production() {
                             profile.session.production_begin_attempted = false;
+                            // Reopen only after a clean manual COMMIT/ROLLBACK
+                            // in the editor, never silently over an error or
+                            // lost session.
+                            reopen_production = !lost
+                                && error.is_none()
+                                && profile.session.auto_after_end != Some(tab);
                         }
                         if left_manual && profile.session.auto_after_end != Some(tab) {
                             profile.session.notice = Some(
@@ -3426,11 +3551,10 @@ impl Workspace {
                             // Dropped unsent, it opened nothing: the session
                             // is still autocommitting, and the switch says so.
                             if matches!(&result, Err(error) if crate::db::sent_nothing(error)) {
-                                profile.auto_commit = true;
                                 if published.is_some_and(|at| !profile.superseded(at)) {
-                                    profile.in_transaction = false;
-                                    profile.transaction_statements.clear();
+                                    profile.reset_transaction_state();
                                 }
+                                profile.auto_commit = true;
                             }
                         }
                         if profile.session.auto_after_end == Some(tab) {
@@ -3870,6 +3994,18 @@ impl Workspace {
                         unrecorded = None;
                         let _ = store::append_history(&id, &landed);
                         workspace.remember_run(&id, landed);
+                    }
+                    if bound_db.is_none()
+                        && !alongside
+                        && !role_change
+                        && workspace.issued_to(&id, generation).is_some_and(|profile| {
+                            profile.in_transaction && profile.has_uncommitted_entries()
+                        })
+                    {
+                        workspace.mark_tx_activity(&id, cx);
+                    }
+                    if reopen_production {
+                        workspace.ensure_production_manual_for(&id, true, cx);
                     }
                     // Hidden for statements that answer with nothing to read,
                     // the pane comes back for one that does, queued lanes

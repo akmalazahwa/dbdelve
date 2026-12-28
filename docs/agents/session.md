@@ -1873,6 +1873,22 @@ read, so the config's password is blank and nothing reaches the Keychain. The
 command is stored as typed (`password_command`, `password_expires` in
 `profiles.toml`), and restore drops one from an engine that does not take it.
 
+**Idle transaction warning** (`Profile.tx_idle_task`, `timers.rs`) is a third
+one-shot timer on the same clock: when an open transaction holding at least one
+user-visible statement (`Profile::has_uncommitted_entries`) sits idle past
+`tx_idle_warn_minutes` (default 5 minutes globally in `[settings]`, overridable
+per profile, `0` off), it raises a non-blocking banner under the titlebar with
+**Roll back**, **Commit**, **View history**, **Snooze**, and **Dismiss** plus a
+single `request_attention()` ping (no repeating animation, no automatic
+rollback). `tx_last_activity` moves only on statements run on the profile's own
+session, never on keep-alive pings, catalog reads, or bound tabs.
+
+**Transaction History** (`Profile::transaction_entries`, `render_tx_history`)
+is the single in-memory source of truth shared by the Auto prompt, the status
+bar's `History (N)` button (shown for every open transaction), and `Palette ->
+History`'s `Uncommitted` filter. Entries are keyed by a monotonic `id` so
+filtering, sorting, search, and concurrent landings never drift.
+
 **The ODBC tile** is one tile per discovered plugin (`Target::tiles`, after the
 built-ins, wearing one generic plug icon), shown only when the bridge is
 staged or bundled. Its fields are fixed (`Fields::ConnectionString`):

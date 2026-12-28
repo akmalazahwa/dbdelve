@@ -43475,8 +43475,10 @@ fn recorded_statements(workspace: &Entity<Workspace>, cx: &mut VisualTestContext
         workspace
             .profile()
             .expect("a profile is in front")
-            .transaction_statements
-            .clone()
+            .transaction_statements()
+            .into_iter()
+            .map(str::to_string)
+            .collect()
     })
 }
 
@@ -43659,9 +43661,9 @@ fn production_transaction_controls_run_without_writing_to_the_buffer(cx: &mut Te
         });
         let initial_buffer = editor_text(cx);
 
-        cx.update(|window, cx| {
+        cx.update(|_, cx| {
             workspace.update(cx, |workspace, cx| {
-                workspace.ensure_production_manual(window, cx);
+                workspace.ensure_production_manual(false, cx);
             });
         });
         settle(cx);
@@ -43692,7 +43694,11 @@ fn production_transaction_controls_run_without_writing_to_the_buffer(cx: &mut Te
             workspace.profile().unwrap().session.queries.len()
         });
         let count = workspace.read_with(cx, |workspace, _| {
-            workspace.profile().unwrap().transaction_entries.len()
+            workspace
+                .profile()
+                .unwrap()
+                .visible_transaction_entries()
+                .count()
         });
         assert_eq!(
             count, 2,
@@ -43765,6 +43771,283 @@ fn production_transaction_controls_run_without_writing_to_the_buffer(cx: &mut Te
 }
 
 #[gpui::test]
+fn tx_control_in_flight_blocks_non_tx_statements_and_reopen_keeps_later_entries(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_a_writable_t(cx);
+        manual_with_open_transaction(&workspace, cx, "INSERT INTO t VALUES (1)");
+
+        // While a background transaction control is in flight, even a plain
+        // INSERT or SELECT on the profile's own session must be refused.
+        workspace.update(cx, |workspace, _| {
+            workspace.profile_mut().unwrap().tx_control_in_flight = true;
+        });
+        run_in_front(&workspace, cx, "INSERT INTO t VALUES (2)");
+        let notice = workspace.read_with(cx, |workspace, _| {
+            workspace
+                .profile()
+                .unwrap()
+                .session
+                .tab_notice
+                .as_ref()
+                .map(|(_, text)| text.clone())
+        });
+        assert!(
+            notice.as_deref().is_some_and(|text| {
+                text.contains("transaction control statement is still running")
+            }),
+            "expected tx_control_in_flight refusal, got {notice:?}"
+        );
+        workspace.update(cx, |workspace, _| {
+            workspace.profile_mut().unwrap().tx_control_in_flight = false;
+        });
+
+        // `reopen_landed` uses one list (`transaction_entries`), so an entry
+        // recorded after `since` is preserved even though index 0 is a bare BEGIN.
+        workspace.update(cx, |workspace, _| {
+            let profile = workspace.profile_mut().unwrap();
+            let since = profile.transaction_entries.len();
+            profile.record_sent_entry(
+                "INSERT INTO t VALUES (99)",
+                None,
+                None,
+                crate::session::TxEntryOrigin::User,
+                Some("Query 1".into()),
+            );
+            profile.reopen_landed("COMMIT;\n\nBEGIN;", since, false, None);
+            assert_eq!(
+                profile.transaction_statements(),
+                ["BEGIN;", "INSERT INTO t VALUES (99)"]
+            );
+            let visible: Vec<&str> = profile
+                .visible_transaction_entries()
+                .map(|(_, entry)| entry.sql.as_str())
+                .collect();
+            assert_eq!(visible, ["INSERT INTO t VALUES (99)"]);
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn manual_non_production_tracks_history_filters_savepoints_and_escape(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_a_writable_t(cx);
+        toggle_auto_commit(cx);
+        // Opening BEGIN must have its outcome updated in memory via `remember_run`.
+        workspace.read_with(cx, |workspace, _| {
+            let begin = workspace
+                .profile()
+                .unwrap()
+                .session
+                .history
+                .iter()
+                .find(|entry| entry.sql == "BEGIN");
+            assert!(
+                begin.is_some_and(|entry| entry.ms.is_some()),
+                "background BEGIN must update in-memory session.history: {begin:?}"
+            );
+        });
+
+        // Pure SELECT on SQLite skips savepoint overhead; write gets a savepoint;
+        // failed statement is marked Failed.
+        run_in_front(&workspace, cx, "SELECT count(*) FROM t");
+        run_in_front(&workspace, cx, "INSERT INTO t VALUES (42)");
+        workspace.update_in(cx, |workspace, window, cx| {
+            let editor = workspace
+                .profile()
+                .unwrap()
+                .session
+                .active_query_tab()
+                .unwrap()
+                .editor
+                .clone();
+            editor.update(cx, |input, cx| {
+                input.set_value("SELECT * FROM nonexistent_table_xyz", window, cx);
+            });
+        });
+        cx.dispatch_action(crate::actions::RunQuery);
+        settle(cx);
+
+        workspace.read_with(cx, |workspace, _| {
+            let profile = workspace.profile().unwrap();
+            let visible: Vec<_> = profile.visible_transaction_entries().collect();
+            assert_eq!(visible.len(), 3);
+            assert_eq!(visible[0].1.kind, crate::sql::StatementKind::Read);
+            assert_eq!(
+                visible[0].1.savepoint, None,
+                "SQLite SELECT skips savepoint"
+            );
+            assert_eq!(visible[1].1.kind, crate::sql::StatementKind::Write);
+            assert!(
+                visible[1].1.savepoint.is_some(),
+                "Manual non-Production write gets an automatic savepoint"
+            );
+            assert_eq!(visible[2].1.status, crate::session::TxEntryStatus::Failed);
+            assert!(visible[2].1.error.is_some());
+
+            let (total, writes, reads, failed) = profile.uncommitted_counts();
+            assert_eq!((total, writes, reads, failed), (3, 1, 2, 1));
+            assert_eq!(
+                visible
+                    .iter()
+                    .filter(|(_, e)| crate::session::TxHistoryFilter::Writes.admits(e))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                visible
+                    .iter()
+                    .filter(|(_, e)| crate::session::TxHistoryFilter::Reads.admits(e))
+                    .count(),
+                2
+            );
+            assert_eq!(
+                visible
+                    .iter()
+                    .filter(|(_, e)| crate::session::TxHistoryFilter::Failed.admits(e))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                visible
+                    .iter()
+                    .filter(|(_, e)| crate::session::TxHistoryFilter::Undoable.admits(e))
+                    .count(),
+                1
+            );
+        });
+
+        // Escape closes tx-history.
+        workspace.update(cx, |workspace, cx| {
+            workspace.toggle_tx_history(cx);
+        });
+        settle(cx);
+        assert!(workspace.read_with(cx, |workspace, _| {
+            workspace.profile().unwrap().session.tx_history_open
+        }));
+        cx.dispatch_action(crate::actions::ShowEditor);
+        settle(cx);
+        assert!(workspace.read_with(cx, |workspace, _| {
+            !workspace.profile().unwrap().session.tx_history_open
+        }));
+
+        // Reconnect clears tx_history_open and transaction_aborted.
+        workspace.update(cx, |workspace, cx| {
+            let profile = workspace.profile_mut().unwrap();
+            profile.session.tx_history_open = true;
+            profile.transaction_aborted = true;
+            workspace.reconnect(0, cx);
+        });
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            let profile = workspace.profile().unwrap();
+            assert!(!profile.session.tx_history_open);
+            assert!(!profile.transaction_aborted);
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn idle_transaction_warning_fires_snoozes_dismisses_and_rolls_back(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_a_writable_t(cx);
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_tx_idle_warn_minutes(Some(1), cx);
+        });
+        toggle_auto_commit(cx);
+
+        // Empty Manual BEGIN must not raise an idle rollback warning.
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(120));
+        settle(cx);
+        assert!(
+            workspace.read_with(cx, |workspace, _| {
+                workspace.profile().unwrap().tx_idle_warning.is_none()
+            }),
+            "empty Manual BEGIN should not warn"
+        );
+
+        // Run a write; after 1 minute idle the banner warning activates.
+        run_in_front(&workspace, cx, "INSERT INTO t VALUES (7)");
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(61));
+        settle(cx);
+        assert!(
+            workspace.read_with(cx, |workspace, _| {
+                workspace
+                    .profile()
+                    .unwrap()
+                    .tx_idle_warning
+                    .as_ref()
+                    .is_some_and(|w| !w.dismissed)
+                    && workspace
+                        .profile()
+                        .unwrap()
+                        .visible_transaction_entries()
+                        .count()
+                        == 1
+            }),
+            "idle warning should fire after threshold"
+        );
+
+        // Snooze clears the warning and waits another full interval.
+        let id = workspace.read_with(cx, |workspace, _| workspace.profile().unwrap().id.clone());
+        workspace.update(cx, |workspace, cx| {
+            workspace.snooze_tx_idle_warning(&id, cx);
+        });
+        assert!(workspace.read_with(cx, |workspace, _| {
+            workspace.profile().unwrap().tx_idle_warning.is_none()
+        }));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(30));
+        settle(cx);
+        assert!(workspace.read_with(cx, |workspace, _| {
+            workspace.profile().unwrap().tx_idle_warning.is_none()
+        }));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(35));
+        settle(cx);
+        assert!(workspace.read_with(cx, |workspace, _| {
+            workspace
+                .profile()
+                .unwrap()
+                .tx_idle_warning
+                .as_ref()
+                .is_some_and(|w| !w.dismissed)
+        }));
+
+        // Dismiss hides for the current idle episode, until another statement runs.
+        workspace.update(cx, |workspace, cx| {
+            workspace.dismiss_tx_idle_warning(&id, cx);
+        });
+        assert!(workspace.read_with(cx, |workspace, _| {
+            workspace
+                .profile()
+                .unwrap()
+                .tx_idle_warning
+                .as_ref()
+                .is_some_and(|w| w.dismissed)
+        }));
+
+        // Roll back from the idle warning handler discards the row and clears state.
+        workspace.update(cx, |workspace, cx| {
+            workspace.rollback_idle_profile(&id, cx);
+        });
+        settle(cx);
+        assert!(workspace.read_with(cx, |workspace, _| {
+            let profile = workspace.profile().unwrap();
+            profile.tx_idle_warning.is_none() && !profile.has_uncommitted_entries()
+        }));
+        run_in_front(&workspace, cx, "SELECT count(*) FROM t");
+        assert_eq!(answer(&workspace, cx).as_deref(), Some("0"));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn a_refused_edit_is_not_recorded_in_the_open_transaction_and_a_reconnect_empties_it(
     cx: &mut TestAppContext,
 ) {
@@ -43815,7 +44098,7 @@ fn a_refused_edit_is_not_recorded_in_the_open_transaction_and_a_reconnect_emptie
         workspace.read_with(cx, |workspace, _| {
             let profile = &workspace.profiles[0];
             assert!(
-                profile.transaction_statements.is_empty() && !profile.in_transaction,
+                profile.transaction_entries.is_empty() && !profile.in_transaction,
                 "a disconnect empties the record with the transaction"
             );
         });
@@ -44134,7 +44417,7 @@ fn a_failed_pair_that_ended_the_transaction_leaves_manual(cx: &mut TestAppContex
         };
         workspace.update(cx, |workspace, _| {
             let profile = workspace.profile_mut().expect("a profile is in front");
-            let since = profile.transaction_statements.len();
+            let since = profile.transaction_entries.len();
             profile.reopen_landed("COMMIT;\n\nBEGIN;", since, false, Some(&ended));
         });
         let (auto_commit, open, _) = transaction_state(&workspace, cx);
@@ -44156,7 +44439,7 @@ fn a_pair_landing_under_the_auto_prompt_closes_it(cx: &mut TestAppContext) {
         assert_eq!(front_dialog(&workspace, cx), Some("end-transaction"));
         workspace.update(cx, |workspace, cx| {
             let profile = workspace.profile_mut().expect("a profile is in front");
-            let since = profile.transaction_statements.len();
+            let since = profile.transaction_entries.len();
             profile.reopen_landed("COMMIT;\n\nBEGIN;", since, false, None);
             cx.notify();
         });
@@ -44597,7 +44880,7 @@ fn the_servers_word_on_the_transaction_outranks_what_was_sent(cx: &mut TestAppCo
             };
             assert!(!profile.end_landed("UPDATE t SET b = 1; COMMIT", true, false, Some(&kept)));
             assert!(profile.in_transaction && !profile.auto_commit, "still open");
-            let since = profile.transaction_statements.len();
+            let since = profile.transaction_entries.len();
             assert!(!profile.reopen_landed(
                 "UPDATE t SET b = 1; COMMIT;\n\nBEGIN;",
                 since,
@@ -44619,7 +44902,7 @@ fn the_servers_word_on_the_transaction_outranks_what_was_sent(cx: &mut TestAppCo
             assert!(profile.in_transaction);
             assert!(profile.ended_by_server(profile.transaction_sends()));
             assert!(profile.auto_commit && !profile.in_transaction);
-            assert!(profile.transaction_statements.is_empty());
+            assert!(profile.transaction_entries.is_empty());
         });
         quit(workspace, cx);
     });
@@ -47184,7 +47467,7 @@ fn an_end_of_the_transaction_dropped_unsent_leaves_it_open(cx: &mut TestAppConte
         workspace.update(cx, |workspace, _| {
             let profile = workspace.profile_mut().expect("a profile is in front");
             profile.end_landed("ROLLBACK", true, false, Some(&refused));
-            assert!(!profile.in_transaction && profile.transaction_statements.is_empty());
+            assert!(!profile.in_transaction && profile.transaction_entries.is_empty());
             profile.in_transaction = true;
             profile.end_landed("ROLLBACK", true, true, Some(&unsent));
             assert!(!profile.in_transaction, "a lost session keeps nothing");

@@ -105,13 +105,141 @@ impl ConnectionType {
     }
 }
 
-/// One statement executed inside an open transaction, with its optional
-/// savepoint so Production connections can roll back to a chosen point.
+/// Default minutes an open transaction with uncommitted statements may sit idle
+/// before DBDelve shows a rollback warning banner.
+pub(crate) const DEFAULT_TX_IDLE_WARN_MINUTES: u32 = 5;
+
+/// Execution status of one statement inside an open transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TxEntryStatus {
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+impl TxEntryStatus {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Succeeded => "ok",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// Where an entry in the open transaction originated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TxEntryOrigin {
+    User,
+    GridEdit,
+}
+
+/// Filter pills for the Transaction History modal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TxHistoryFilter {
+    #[default]
+    All,
+    Writes,
+    Reads,
+    Ddl,
+    Failed,
+    Undoable,
+}
+
+impl TxHistoryFilter {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::All,
+        Self::Writes,
+        Self::Reads,
+        Self::Ddl,
+        Self::Failed,
+        Self::Undoable,
+    ];
+
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Writes => "Writes",
+            Self::Reads => "Reads",
+            Self::Ddl => "DDL",
+            Self::Failed => "Failed",
+            Self::Undoable => "Undoable",
+        }
+    }
+
+    pub(crate) fn admits(self, entry: &TransactionEntry) -> bool {
+        match self {
+            Self::All => true,
+            Self::Writes => entry.kind == sql::StatementKind::Write,
+            Self::Reads => entry.kind == sql::StatementKind::Read,
+            Self::Ddl => entry.kind == sql::StatementKind::Ddl,
+            Self::Failed => entry.status == TxEntryStatus::Failed,
+            Self::Undoable => entry.savepoint.is_some(),
+        }
+    }
+}
+
+/// Sort order for the Transaction History modal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TxHistoryOrder {
+    #[default]
+    Oldest,
+    Newest,
+}
+
+impl TxHistoryOrder {
+    pub(crate) const ALL: [Self; 2] = [Self::Oldest, Self::Newest];
+
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Self::Oldest => "Oldest",
+            Self::Newest => "Newest",
+        }
+    }
+}
+
+/// Active idle-transaction warning shown as a non-blocking banner.
+#[derive(Clone, Debug)]
+pub(crate) struct TxIdleWarning {
+    pub(crate) idle_since: std::time::Instant,
+    pub(crate) dismissed: bool,
+}
+
+/// One statement executed inside an open transaction, held in memory only as
+/// the single source of truth for Transaction History, the Auto prompt, and
+/// savepoint undo.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TransactionEntry {
+    pub(crate) id: u64,
     pub(crate) sql: String,
+    pub(crate) kind: sql::StatementKind,
+    pub(crate) status: TxEntryStatus,
+    pub(crate) origin: TxEntryOrigin,
+    pub(crate) at_ms: u64,
+    pub(crate) elapsed_ms: Option<u64>,
+    pub(crate) rows: Option<u64>,
+    pub(crate) affected: Option<u64>,
+    pub(crate) error: Option<String>,
+    pub(crate) tab_label: Option<String>,
     pub(crate) savepoint: Option<String>,
-    pub(crate) failed: bool,
+}
+
+impl TransactionEntry {
+    pub(crate) fn failed(&self) -> bool {
+        self.status == TxEntryStatus::Failed
+    }
+
+    pub(crate) fn is_visible(&self) -> bool {
+        self.kind != sql::StatementKind::Bracket
+    }
+}
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
 }
 
 /// Asked by a keep-alive ping once it holds its session: whether the session
@@ -185,16 +313,26 @@ pub(crate) struct Profile {
     /// as the next transaction opens.
     pub(crate) transaction_aborted: bool,
     /// Every statement the next `COMMIT` or `ROLLBACK` on the connection's
-    /// session ends: the user's statements and dbdelve's edits applied on that
-    /// session, but never dbdelve's reads, for the Auto prompt to list. Held in memory only and never written to the
-    /// history file, `profiles.toml` or any log, since it is SQL text that
-    /// ends with its session. Emptied with [`Profile::in_transaction`].
-    pub(crate) transaction_statements: Vec<String>,
-    /// Richer per-statement record for the Transaction History popover,
-    /// carrying the savepoint name created before each statement when active.
+    /// session ends: the user's statements, bare transaction openers
+    /// (`StatementKind::Bracket`, hidden in the user-facing Transaction History
+    /// modal), and dbdelve's edits applied on that session, never dbdelve's
+    /// reads. Single source of truth, held in memory only and never written to
+    /// disk. Emptied with [`Profile::in_transaction`].
     pub(crate) transaction_entries: Vec<TransactionEntry>,
+    /// Monotonic id assigned to each [`TransactionEntry`], never reset, so
+    /// selection, savepoint cleanup, and landing updates never drift across
+    /// concurrent runs or filters.
+    pub(crate) next_tx_entry_id: u64,
     /// Monotonic counter for generated `_dbdelve_sp_<n>` savepoint names.
     pub(crate) savepoint_counter: u64,
+    /// When the open transaction last ran a statement on the profile's own
+    /// session, on `BackgroundExecutor::now` so tests can advance the clock.
+    pub(crate) tx_last_activity: Option<std::time::Instant>,
+    /// One-shot timer that fires when an uncommitted transaction sits idle
+    /// past its warning threshold. Dropped automatically on end/disconnect.
+    pub(crate) tx_idle_task: Option<gpui::Task<()>>,
+    /// Active rollback warning banner state for this profile's transaction.
+    pub(crate) tx_idle_warning: Option<TxIdleWarning>,
     /// How many submissions have set [`Self::in_transaction`] as they were
     /// sent. An end of the transaction is settled only when it lands, so one
     /// sent before this moved was overtaken on the session by the later
@@ -464,13 +602,127 @@ impl Profile {
         if !self.in_transaction || self.superseded(sent_at) {
             return false;
         }
-        self.transaction_statements.clear();
+        self.reset_transaction_state();
+        self.leave_manual()
+    }
+
+    /// Clear every in-memory field describing an open transaction on the
+    /// profile's own session. Does not change `auto_commit`, which callers
+    /// decide separately.
+    pub(crate) fn reset_transaction_state(&mut self) {
         self.transaction_entries.clear();
         self.savepoint_counter = 0;
+        self.transaction_aborted = false;
+        self.in_transaction = false;
+        self.tx_last_activity = None;
+        self.tx_idle_task = None;
+        self.tx_idle_warning = None;
         self.session.tx_history_open = false;
         self.session.tx_history_selected = None;
-        self.in_transaction = false;
-        self.leave_manual()
+        self.session.tx_history_error = None;
+    }
+
+    /// All SQL strings in the open transaction (including bare `BEGIN`
+    /// brackets), in execution order.
+    pub(crate) fn transaction_statements(&self) -> Vec<&str> {
+        self.transaction_entries
+            .iter()
+            .map(|entry| entry.sql.as_str())
+            .collect()
+    }
+
+    /// User-visible statements in the open transaction (excludes bare `BEGIN`
+    /// openers), paired with their 1-based sequence number.
+    pub(crate) fn visible_transaction_entries(
+        &self,
+    ) -> impl Iterator<Item = (usize, &TransactionEntry)> {
+        self.transaction_entries
+            .iter()
+            .filter(|entry| entry.is_visible())
+            .enumerate()
+            .map(|(i, entry)| (i + 1, entry))
+    }
+
+    /// Whether the open transaction holds any user-visible statement.
+    pub(crate) fn has_uncommitted_entries(&self) -> bool {
+        self.transaction_entries
+            .iter()
+            .any(|entry| entry.is_visible())
+    }
+
+    /// `(total, writes_and_ddl, reads, failed)` across user-visible entries.
+    pub(crate) fn uncommitted_counts(&self) -> (usize, usize, usize, usize) {
+        let mut total = 0;
+        let mut writes = 0;
+        let mut reads = 0;
+        let mut failed = 0;
+        for entry in self
+            .transaction_entries
+            .iter()
+            .filter(|entry| entry.is_visible())
+        {
+            total += 1;
+            if entry.kind.is_write_or_ddl() {
+                writes += 1;
+            } else if entry.kind == sql::StatementKind::Read {
+                reads += 1;
+            }
+            if entry.failed() {
+                failed += 1;
+            }
+        }
+        (total, writes, reads, failed)
+    }
+
+    pub(crate) fn mark_tx_entry_finished(
+        &mut self,
+        entry_id: u64,
+        status: TxEntryStatus,
+        elapsed_ms: u64,
+        rows: Option<u64>,
+        affected: Option<u64>,
+        error: Option<String>,
+    ) {
+        if let Some(entry) = self
+            .transaction_entries
+            .iter_mut()
+            .find(|entry| entry.id == entry_id)
+        {
+            entry.status = status;
+            entry.elapsed_ms = Some(elapsed_ms);
+            entry.rows = rows;
+            entry.affected = affected;
+            entry.error = error.map(|msg| msg.chars().take(300).collect());
+        }
+    }
+
+    pub(crate) fn clear_tx_entry_savepoint(&mut self, entry_id: u64) {
+        if let Some(entry) = self
+            .transaction_entries
+            .iter_mut()
+            .find(|entry| entry.id == entry_id)
+        {
+            entry.savepoint = None;
+        }
+    }
+
+    /// Truncate from `entry_id` (inclusive) onward after a `ROLLBACK TO
+    /// SAVEPOINT` succeeds. Returns the 1-based visible entry number that was
+    /// undone from.
+    pub(crate) fn truncate_from_tx_entry(&mut self, entry_id: u64) -> Option<usize> {
+        let pos = self
+            .transaction_entries
+            .iter()
+            .position(|entry| entry.id == entry_id)?;
+        let display_number = self.transaction_entries[..=pos]
+            .iter()
+            .filter(|entry| entry.is_visible())
+            .count()
+            .max(1);
+        self.transaction_entries.truncate(pos);
+        self.session.tx_history_selected = None;
+        self.session.tx_history_error = None;
+        Some(display_number)
     }
 
     /// Whether the open transaction failed and can only be rolled back
@@ -523,16 +775,17 @@ impl Profile {
     ) -> bool {
         match error {
             None => {
-                let later = self
-                    .transaction_statements
-                    .split_off(since.min(self.transaction_statements.len()));
                 let later_entries = self
                     .transaction_entries
                     .split_off(since.min(self.transaction_entries.len()));
                 self.record_sent(sql, Some(true));
-                self.transaction_statements.extend(later);
                 self.transaction_entries.extend(later_entries);
                 self.transaction_aborted = false;
+                self.tx_idle_warning = None;
+                self.tx_idle_task = None;
+                if !self.has_uncommitted_entries() {
+                    self.tx_last_activity = None;
+                }
                 // An Auto prompt open over the pair was answered for the
                 // transaction it ended; the one it opened needs asking anew.
                 self.session.auto_commit_prompt = None;
@@ -549,108 +802,142 @@ impl Profile {
                         || failed_before_end(self.config.engine(), sql)) =>
             {
                 self.transaction_aborted |= failed_before_end(self.config.engine(), sql);
-                self.transaction_statements.push(sql.to_string());
+                let id = self.alloc_tx_entry_id();
                 self.transaction_entries.push(TransactionEntry {
+                    id,
                     sql: sql.to_string(),
+                    kind: sql::StatementKind::Other,
+                    status: TxEntryStatus::Failed,
+                    origin: TxEntryOrigin::User,
+                    at_ms: now_epoch_ms(),
+                    elapsed_ms: None,
+                    rows: None,
+                    affected: None,
+                    error: Some(error.message.chars().take(300).collect()),
+                    tab_label: None,
                     savepoint: None,
-                    failed: true,
                 });
                 false
             }
             Some(_) => {
                 self.record_sent(sql, Some(false));
-                self.in_transaction = false;
+                self.reset_transaction_state();
                 self.leave_manual()
             }
         }
     }
 
+    fn alloc_tx_entry_id(&mut self) -> u64 {
+        self.next_tx_entry_id += 1;
+        self.next_tx_entry_id
+    }
+
+    fn make_tx_entry(
+        &mut self,
+        sql: String,
+        savepoint: Option<String>,
+        origin: TxEntryOrigin,
+        tab_label: Option<String>,
+    ) -> TransactionEntry {
+        let engine = self.config.engine();
+        let id = self.alloc_tx_entry_id();
+        let kind = sql::statement_kind(engine, &sql);
+        let status = if kind == sql::StatementKind::Bracket {
+            TxEntryStatus::Succeeded
+        } else {
+            TxEntryStatus::Running
+        };
+        TransactionEntry {
+            id,
+            sql,
+            kind,
+            status,
+            origin,
+            at_ms: now_epoch_ms(),
+            elapsed_ms: None,
+            rows: None,
+            affected: None,
+            error: None,
+            tab_label,
+            savepoint,
+        }
+    }
+
     /// Keeps `sql`, which was just sent on the connection's own session, in
-    /// [`Profile::transaction_statements`] when the next `COMMIT` or
-    /// `ROLLBACK` will end it. `transaction` is what `sql::Leaves` says the
-    /// submission does to the transaction: `Some(false)` ends one and empties
-    /// the record, `Some(true)` leaves one open and starts the record again
-    /// with what this submission runs after its last end when the open
-    /// transaction really ended, and
-    /// `None` appends only while one is open. Called before [`Profile::in_transaction`] is
-    /// updated for the same submission, because it reads whether a
+    /// [`Profile::transaction_entries`] when the next `COMMIT` or `ROLLBACK`
+    /// will end it. `transaction` is what `sql::Leaves` says the submission
+    /// does to the transaction: `Some(false)` ends one and empties the record,
+    /// `Some(true)` leaves one open and starts the record again with what
+    /// follows its last end when the open transaction really ended, and `None`
+    /// appends only while one is open. Called before [`Profile::in_transaction`]
+    /// is updated for the same submission, because it reads whether a
     /// transaction was open before it.
     pub(crate) fn next_savepoint_name(&mut self) -> String {
         self.savepoint_counter += 1;
         format!("_dbdelve_sp_{}", self.savepoint_counter)
     }
 
-    pub(crate) fn record_sent_with_savepoint(
+    pub(crate) fn record_sent_entry(
         &mut self,
         sql: &str,
         transaction: Option<bool>,
         savepoint: Option<String>,
-    ) {
-        let entry = |sql: String, sp: Option<String>| TransactionEntry {
-            sql,
-            savepoint: sp,
-            failed: false,
-        };
+        origin: TxEntryOrigin,
+        tab_label: Option<String>,
+    ) -> Option<u64> {
         match transaction {
             Some(false) => {
-                self.transaction_statements.clear();
-                self.transaction_entries.clear();
-                self.savepoint_counter = 0;
-                self.session.tx_history_open = false;
-                self.session.tx_history_selected = None;
+                self.reset_transaction_state();
+                None
             }
             Some(true) => {
                 let engine = self.config.engine();
                 if crate::sql::ends_transaction(engine, sql) {
                     let rest = crate::sql::after_last_end(engine, sql);
                     self.savepoint_counter = 0;
+                    self.tx_idle_warning = None;
                     self.session.tx_history_selected = None;
+                    self.session.tx_history_error = None;
                     if rest.is_empty() {
-                        self.transaction_statements.clear();
                         self.transaction_entries.clear();
+                        None
                     } else {
-                        self.transaction_statements = vec![rest.to_string()];
-                        // Keep internal `BEGIN` out of the user-facing History list.
-                        let trimmed = rest.trim().trim_end_matches(';').trim();
-                        let is_bare_begin = trimmed.eq_ignore_ascii_case("BEGIN")
-                            || trimmed.eq_ignore_ascii_case("BEGIN TRANSACTION")
-                            || trimmed.eq_ignore_ascii_case("START TRANSACTION");
-                        self.transaction_entries = if is_bare_begin {
-                            Vec::new()
-                        } else {
-                            vec![entry(rest.to_string(), savepoint)]
-                        };
+                        let entry =
+                            self.make_tx_entry(rest.to_string(), savepoint, origin, tab_label);
+                        let id = entry.id;
+                        let is_bracket = entry.kind == sql::StatementKind::Bracket;
+                        self.transaction_entries = vec![entry];
+                        (!is_bracket).then_some(id)
                     }
                 } else if !self.in_transaction || engine.begin_ends_open_transaction() {
                     self.savepoint_counter = 0;
+                    self.tx_idle_warning = None;
                     self.session.tx_history_selected = None;
-                    self.transaction_statements = vec![sql.to_string()];
-                    let trimmed = sql.trim().trim_end_matches(';').trim();
-                    let is_bare_begin = trimmed.eq_ignore_ascii_case("BEGIN")
-                        || trimmed.eq_ignore_ascii_case("BEGIN TRANSACTION")
-                        || trimmed.eq_ignore_ascii_case("START TRANSACTION");
-                    self.transaction_entries = if is_bare_begin {
-                        Vec::new()
-                    } else {
-                        vec![entry(sql.to_string(), savepoint)]
-                    };
+                    self.session.tx_history_error = None;
+                    let entry = self.make_tx_entry(sql.to_string(), savepoint, origin, tab_label);
+                    let id = entry.id;
+                    let is_bracket = entry.kind == sql::StatementKind::Bracket;
+                    self.transaction_entries = vec![entry];
+                    (!is_bracket).then_some(id)
                 } else {
-                    self.transaction_statements.push(sql.to_string());
-                    self.transaction_entries
-                        .push(entry(sql.to_string(), savepoint));
+                    let entry = self.make_tx_entry(sql.to_string(), savepoint, origin, tab_label);
+                    let id = entry.id;
+                    self.transaction_entries.push(entry);
+                    Some(id)
                 }
             }
             None if self.in_transaction => {
-                self.transaction_statements.push(sql.to_string());
-                self.transaction_entries
-                    .push(entry(sql.to_string(), savepoint));
+                let entry = self.make_tx_entry(sql.to_string(), savepoint, origin, tab_label);
+                let id = entry.id;
+                self.transaction_entries.push(entry);
+                Some(id)
             }
-            None => {}
+            None => None,
         }
     }
 
     pub(crate) fn record_sent(&mut self, sql: &str, transaction: Option<bool>) {
-        self.record_sent_with_savepoint(sql, transaction, None);
+        self.record_sent_entry(sql, transaction, None, TxEntryOrigin::User, None);
     }
 
     /// Why a queue of reads on this connection runs in turn rather than at
@@ -947,9 +1234,7 @@ impl Profile {
     /// block those actions.
     pub(crate) fn any_uncommitted_work(&self) -> bool {
         let own_dirty = self.in_transaction
-            && (self.auto_commit
-                || !self.transaction_entries.is_empty()
-                || self.transaction_aborted);
+            && (self.auto_commit || self.has_uncommitted_entries() || self.transaction_aborted);
         own_dirty
             || self
                 .sessions_to_hold()
@@ -1291,6 +1576,7 @@ impl Profile {
                 .filter(|script| !script.trim().is_empty()),
             keep_alive_seconds: self.behaviour.keep_alive,
             idle_timeout_minutes: self.behaviour.idle_timeout,
+            tx_idle_warn_minutes: self.behaviour.tx_idle_warn,
             time_zone: server.and_then(|server| server.time_zone.clone()),
             driver_properties: server
                 .map(|server| server.properties.stored())
@@ -1513,16 +1799,21 @@ pub(crate) struct Session {
     /// The question turning auto-commit back on asks while a transaction is
     /// open: commit it, roll it back, or leave it.
     pub(crate) auto_commit_prompt: Option<AutoCommitPrompt>,
-    /// Whether the DBeaver-style Transaction History popover is open.
+    /// Whether the Transaction History dialog is open.
     pub(crate) tx_history_open: bool,
-    /// Selected 0-based index in `Profile::transaction_entries`.
-    pub(crate) tx_history_selected: Option<usize>,
+    /// Selected entry id (`TransactionEntry::id`) in Transaction History.
+    pub(crate) tx_history_selected: Option<u64>,
+    /// Active filter pill in Transaction History.
+    pub(crate) tx_history_filter: TxHistoryFilter,
+    /// Active sort order in Transaction History.
+    pub(crate) tx_history_order: TxHistoryOrder,
+    /// Fuzzy search input in Transaction History.
+    pub(crate) tx_history_search: Entity<InputState>,
+    /// Last error from a `ROLLBACK TO SAVEPOINT` triggered inside the modal.
+    pub(crate) tx_history_error: Option<String>,
     /// Whether `Workspace::ensure_production_manual` already kicked off the
     /// initial `BEGIN` for this connection generation.
     pub(crate) production_begin_attempted: bool,
-    /// `(tab, entry_index)` waiting for a `ROLLBACK TO SAVEPOINT` to land so
-    /// `transaction_entries` / `transaction_statements` can be truncated.
-    pub(crate) pending_rollback_to: Option<(Tab, usize)>,
     /// The tab the Auto dialog's COMMIT or ROLLBACK is running in. Auto is
     /// read only once that statement lands, because the switch is not
     /// allowed to say Auto over a transaction the server still holds.
@@ -2108,6 +2399,15 @@ impl Session {
         )
         .detach();
 
+        let tx_history_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter statements…"));
+        cx.subscribe(&tx_history_search, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
+
         let saved_queries = store::saved_queries(&id);
         let query_directory = sql_file::canonical(&store::query_directory(&id).unwrap_or_default());
         let stored_queries = adopted(stored_queries, &query_directory);
@@ -2164,8 +2464,11 @@ impl Session {
             auto_commit_prompt: None,
             tx_history_open: false,
             tx_history_selected: None,
+            tx_history_filter: TxHistoryFilter::default(),
+            tx_history_order: TxHistoryOrder::default(),
+            tx_history_search,
+            tx_history_error: None,
             production_begin_attempted: false,
-            pending_rollback_to: None,
             auto_after_end: None,
             manual_after_begin: None,
             notice,
@@ -2924,7 +3227,7 @@ impl Session {
         self.auto_commit_prompt = None;
         self.tx_history_open = false;
         self.tx_history_selected = None;
-        self.pending_rollback_to = None;
+        self.tx_history_error = None;
         // A stopped statement must not survive a tab or profile switch and get
         // confirmed against a connection it was never aimed at.
         self.pending_run = None;
@@ -3564,6 +3867,10 @@ pub(crate) struct Behaviour {
     /// Whole minutes without use after which the profile closes its
     /// sessions; `None` is off. Read by the idle timer only.
     pub(crate) idle_timeout: Option<u32>,
+    /// Whole minutes an open transaction with uncommitted statements may sit
+    /// idle before warning the user to roll back. `None` follows the global
+    /// setting; `Some(0)` turns it off for this profile.
+    pub(crate) tx_idle_warn: Option<u32>,
 }
 
 /// Which surface the main pane is showing, and what a run targets. Both kinds
