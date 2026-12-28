@@ -1,7 +1,8 @@
 name: release
 
-# Run from the Actions tab. Unticked, it builds the Linux (x86_64) and Windows
-# assets (and signs them if UPDATE_SIGNING_KEY is set) without publishing.
+# Run from the Actions tab. Unticked, it builds the Linux (x86_64 .tar.gz,
+# .AppImage, .deb), macOS (.dmg) and Windows (.zip, -setup.exe) assets (and
+# signs them if UPDATE_SIGNING_KEY is set) without publishing.
 # Ticked, it tags the commit as v<Cargo.toml version> and publishes the release
 # to this repository's GitHub Releases. A version with a hyphen (0.2.0-rc.1) is
 # published as a pre-release and may come from any branch.
@@ -161,12 +162,67 @@ jobs:
       # --release`, so this one is the packaging step alone.
       - run: dev/package-appimage.sh
 
+      # Debian/Ubuntu .deb package built from the same Ubuntu 22.04 release binary
+      # so glibc stays compatible with older Debian and Ubuntu LTS releases.
+      - run: dev/package-deb.sh
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: linux-${{ matrix.runner }}
           path: |
             target/linux/dbdelve-*.tar.gz
             target/linux/dbdelve-*.AppImage
+            target/linux/dbdelve-*.deb
+          if-no-files-found: error
+
+  macos:
+    needs: version
+    if: needs.version.outputs.build == 'true'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - if: needs.version.outputs.channel == 'nightly'
+        run: |
+          echo "DBDELVE_CHANNEL=nightly" >> "$GITHUB_ENV"
+          echo "DBDELVE_VERSION=$VERSION" >> "$GITHUB_ENV"
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+
+      # bundle.sh also builds the ODBC bridge; unixODBC compiles from source
+      # into it with the runner's C compiler, so nothing is installed here.
+      # Ad-hoc signed since forks do not carry a Developer ID.
+      - run: dev/bundle.sh
+        env:
+          DBDELVE_CHANNEL: ${{ needs.version.outputs.channel == 'nightly' && 'nightly' || 'release' }}
+          DBDELVE_SIGN_ID: "-"
+
+      - run: |
+          if [[ "$CHANNEL" == nightly ]]; then
+            NAME="DBDelve Nightly"
+            APP="target/macos-nightly/DBDelve Nightly.app"
+            DMG="target/DBDelve-Nightly-$VERSION.dmg"
+          else
+            NAME=DBDelve
+            APP=target/DBDelve.app
+            DMG="target/DBDelve-$VERSION.dmg"
+          fi
+          mkdir -p target/dmg
+          cp -R "$APP" target/dmg/
+          ln -s /Applications target/dmg/Applications
+          SIZE_MB=$(( $(du -sm target/dmg | cut -f1) * 2 + 50 ))
+          hdiutil create -volname "$NAME $VERSION" -srcfolder target/dmg \
+            -size "${SIZE_MB}m" -ov -format UDZO "$DMG"
+        env:
+          CHANNEL: ${{ needs.version.outputs.channel }}
+          VERSION: ${{ needs.version.outputs.version }}
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos
+          path: target/DBDelve-*.dmg
           if-no-files-found: error
 
   windows:
@@ -205,7 +261,7 @@ jobs:
   # Signs assets with minisign when UPDATE_SIGNING_KEY is configured; otherwise
   # skips signing so fork releases work out of the box without auto-update keys.
   sign:
-    needs: [linux, windows]
+    needs: [linux, macos, windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -275,9 +331,11 @@ jobs:
       - run: |
           if [[ "$CHANNEL" == nightly ]]; then
             SLUG=dbdelve-nightly
+            DMG="DBDelve-Nightly-$VERSION.dmg"
             TITLE="DBDelve Nightly $VERSION"
           else
             SLUG=dbdelve
+            DMG="DBDelve-$VERSION.dmg"
             TITLE="DBDelve $VERSION"
           fi
           HAS_SIGS=false
@@ -285,7 +343,10 @@ jobs:
             HAS_SIGS=true
           fi
           for ASSET in \
-            "$SLUG-$VERSION-linux-x86_64.tar.gz" "$SLUG-$VERSION-x86_64.AppImage" \
+            "$SLUG-$VERSION-linux-x86_64.tar.gz" \
+            "$SLUG-$VERSION-x86_64.AppImage" \
+            "$SLUG-$VERSION-linux-amd64.deb" \
+            "$DMG" \
             "$SLUG-$VERSION-windows-x86_64.zip" \
             "$SLUG-$VERSION-windows-x86_64-setup.exe"; do
             if [[ ! -f "dist/$ASSET" ]]; then
