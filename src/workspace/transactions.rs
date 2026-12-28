@@ -421,7 +421,7 @@ impl Workspace {
     pub(crate) fn open_transactions(&self) -> Vec<&str> {
         self.profiles
             .iter()
-            .filter(|profile| profile.any_transaction_open())
+            .filter(|profile| profile.any_uncommitted_work())
             .map(|profile| profile.name.as_str())
             .collect()
     }

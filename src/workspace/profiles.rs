@@ -1276,7 +1276,7 @@ impl Workspace {
             self.profiles.iter().any(|profile| {
                 profile.id == id
                     && profile.config.needs_reconnect(&config)
-                    && profile.any_transaction_open()
+                    && profile.any_uncommitted_work()
             })
         }) {
             if let Some(form) = &mut self.form {
@@ -2055,7 +2055,7 @@ impl Workspace {
         }
         // A switch reconnects or drops the sessions open for other
         // databases, and the server rolls back what the transaction ran.
-        if self.profile().is_some_and(Profile::any_transaction_open) {
+        if self.profile().is_some_and(Profile::any_uncommitted_work) {
             self.note(TRANSACTION_BLOCKS_SWITCH.into(), cx);
             return false;
         }

@@ -43667,6 +43667,12 @@ fn production_transaction_controls_run_without_writing_to_the_buffer(cx: &mut Te
         settle(cx);
         let (auto_commit, open, _) = transaction_state(&workspace, cx);
         assert!(!auto_commit && open, "Production opens Manual");
+        assert!(
+            !workspace.read_with(cx, |workspace, _| {
+                workspace.profile().unwrap().any_uncommitted_work()
+            }),
+            "an empty Manual BEGIN must not block switching databases or quitting"
+        );
         assert_eq!(
             editor_text(cx),
             initial_buffer,
@@ -43674,6 +43680,12 @@ fn production_transaction_controls_run_without_writing_to_the_buffer(cx: &mut Te
         );
 
         run_in_front(&workspace, cx, "INSERT INTO t VALUES (10)");
+        assert!(
+            workspace.read_with(cx, |workspace, _| {
+                workspace.profile().unwrap().any_uncommitted_work()
+            }),
+            "an uncommitted statement in Manual mode blocks switching databases"
+        );
         run_in_front(&workspace, cx, "INSERT INTO t VALUES (20)");
         let after_runs = editor_text(cx);
         let tab_count_before = workspace.read_with(cx, |workspace, _| {

@@ -29,7 +29,7 @@ impl Workspace {
             && (script_refused(profile, mode)
                 || startup_refused(profile, &profile.connected_script, mode));
         let id = profile.id.clone();
-        if regate && profile.any_transaction_open() {
+        if regate && profile.any_uncommitted_work() {
             // The reconnect would drop the sessions, and the server would
             // roll back work the user chose neither to commit nor to discard.
             self.note(

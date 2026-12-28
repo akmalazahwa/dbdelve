@@ -616,3 +616,11 @@ opt-level = 3
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# Local fast-iteration release build (skips ThinLTO, uses parallel codegen and
+# incremental compilation). Use `cargo build --profile release-fast`.
+[profile.release-fast]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+incremental = true

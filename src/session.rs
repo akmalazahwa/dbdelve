@@ -940,6 +940,23 @@ impl Profile {
                 .any(|bound| bound.in_transaction())
     }
 
+    /// Whether a transaction holds statements that have not been committed or
+    /// rolled back. An empty `BEGIN;` held open purely by Manual mode has
+    /// nothing to lose on a database switch, connection save, mode change, or
+    /// quit, so only real statements (or an explicit `BEGIN` in Auto mode)
+    /// block those actions.
+    pub(crate) fn any_uncommitted_work(&self) -> bool {
+        let own_dirty = self.in_transaction
+            && (self.auto_commit
+                || !self.transaction_entries.is_empty()
+                || self.transaction_aborted);
+        own_dirty
+            || self
+                .sessions_to_hold()
+                .iter()
+                .any(|bound| bound.in_transaction())
+    }
+
     /// Whether `session` is still the one registered for `database`. One
     /// that was lost and replaced since has nothing left to say about it.
     pub(crate) fn is_registered(&self, database: &str, session: &Arc<Bound>) -> bool {
