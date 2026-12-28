@@ -269,9 +269,11 @@ jobs:
   # skips signing so fork releases work out of the box without auto-update keys.
   sign:
     needs: [version, linux, macos, windows]
-    # Use always() so skipping the optional macOS job does not skip sign/release.
+    # Use always() && !cancelled() so skipping the optional macOS job does not
+    # skip sign or propagate a skipped state downstream to release.
     if: |
-      always() &&
+      always() && !cancelled() &&
+      needs.version.result == 'success' &&
       needs.version.outputs.build == 'true' &&
       needs.linux.result == 'success' &&
       needs.windows.result == 'success' &&
@@ -326,7 +328,14 @@ jobs:
 
   release:
     needs: [version, sign]
-    if: needs.version.outputs.publish == 'true'
+    # Guard explicitly with always() && !cancelled() because skipping the
+    # optional macOS job caused GitHub Actions to skip release under implicit
+    # success(), and check inputs.publish directly so re-runs keep it too.
+    if: |
+      always() && !cancelled() &&
+      needs.version.result == 'success' &&
+      needs.sign.result == 'success' &&
+      (needs.version.outputs.publish == 'true' || inputs.publish == true)
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -399,7 +408,11 @@ jobs:
   # tags. Only nightly tags are matched, so a stable release is never touched.
   prune:
     needs: [version, release]
-    if: needs.version.outputs.channel == 'nightly'
+    if: |
+      always() && !cancelled() &&
+      needs.version.result == 'success' &&
+      needs.release.result == 'success' &&
+      needs.version.outputs.channel == 'nightly'
     runs-on: ubuntu-latest
     # Deletes releases and their tags.
     permissions:
